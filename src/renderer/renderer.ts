@@ -2,12 +2,15 @@ import {
   DEFAULT_CONFIGURATION,
   isReadinessMode,
   type AppConfiguration,
+  type TerminalCardStatus,
   type ReadinessMode,
   type TerminalConfiguration,
   type TerminalRunState,
   type TerminalStateUpdate
 } from "../shared/configuration";
 
+const MAX_TERMINAL_OUTPUT_CHARS = 50_000;
+let nextTerminalId = 0;
 let cards: HTMLElement[] = [];
 const stageRoot = getElement<HTMLDivElement>("#stages");
 const emptyState = getElement<HTMLDivElement>("#empty-state");
@@ -32,6 +35,18 @@ function addTerminal(): void {
   renderStages();
   markUnsaved();
   getCardField<HTMLInputElement>(card, "path").focus();
+}
+
+function appendTerminalOutput(card: HTMLElement, chunk: string): void {
+  const output = getElement<HTMLPreElement>("[data-terminal-output]", card);
+  const wasAtBottom = output.scrollHeight - output.scrollTop <= output.clientHeight + 1;
+  const updatedOutput = `${output.textContent ?? ""}${chunk}`;
+  output.textContent = updatedOutput.length > MAX_TERMINAL_OUTPUT_CHARS
+    ? updatedOutput.slice(-MAX_TERMINAL_OUTPUT_CHARS)
+    : updatedOutput;
+  if (wasAtBottom) {
+    output.scrollTop = output.scrollHeight;
+  }
 }
 
 function bindEvents(): void {
@@ -127,6 +142,7 @@ function createCommandCard(command: TerminalConfiguration): HTMLElement {
   if (!(clone instanceof HTMLElement)) {
     throw new Error("Não foi possível criar o cartão de terminal.");
   }
+  clone.dataset.terminalId = String(++nextTerminalId);
   getCardField<HTMLInputElement>(clone, "path").value = command.path;
   getCardField<HTMLInputElement>(clone, "command").value = command.command;
   getCardField<HTMLInputElement>(clone, "order").value = String(command.order);
@@ -186,8 +202,29 @@ function getReadiness(card: HTMLElement): ReadinessMode {
   return readiness;
 }
 
+function getTerminalId(card: HTMLElement): string {
+  const terminalId = card.dataset.terminalId;
+  if (!terminalId) {
+    throw new Error("O identificador do cartão de terminal não foi encontrado.");
+  }
+  return terminalId;
+}
+
 function handleTerminalStateUpdate(update: TerminalStateUpdate): void {
-  updateTerminalAction(update.state);
+  if (terminalRunState !== update.state) {
+    updateTerminalAction(update.state);
+  }
+  if (update.terminalId) {
+    const card = cards.find((item) => item.dataset.terminalId === update.terminalId);
+    if (card) {
+      if (update.terminalStatus) {
+        updateCardStatus(card, update.terminalStatus);
+      }
+      if (typeof update.output === "string") {
+        appendTerminalOutput(card, update.output);
+      }
+    }
+  }
   if (update.message) {
     showToast(update.message, update.isError ?? false);
   }
@@ -280,6 +317,13 @@ function renderStages(): void {
   updateOverview(sortedGroups);
 }
 
+function resetTerminalCard(card: HTMLElement): void {
+  card.classList.remove("is-starting", "is-ready", "is-failed");
+  getElement<HTMLSpanElement>("[data-terminal-status]", card).textContent =
+    "Configurado para inicialização";
+  getElement<HTMLPreElement>("[data-terminal-output]", card).textContent = "";
+}
+
 async function saveConfiguration(): Promise<void> {
   if (!validateBeforeSave()) {
     return;
@@ -317,7 +361,8 @@ async function startTerminals(): Promise<void> {
   try {
     await window.repoInitializer.saveConfiguration(configuration);
     markSaved();
-    await window.repoInitializer.startTerminals(configuration);
+    cards.forEach(resetTerminalCard);
+    await window.repoInitializer.startTerminals(configuration, cards.map(getTerminalId));
     showToast("Os terminais atenderam aos critérios de prontidão.");
   } catch (error) {
     console.error("Não foi possível iniciar os terminais.", error);
@@ -339,6 +384,17 @@ async function stopTerminals(): Promise<void> {
       true
     );
   }
+}
+
+function updateCardStatus(card: HTMLElement, status: TerminalCardStatus): void {
+  const labels: Record<TerminalCardStatus, string> = {
+    starting: "Inicializando terminal",
+    ready: "Resultado esperado alcançado",
+    failed: "Resultado esperado não alcançado"
+  };
+  card.classList.remove("is-starting", "is-ready", "is-failed");
+  card.classList.add(`is-${status}`);
+  getElement<HTMLSpanElement>("[data-terminal-status]", card).textContent = labels[status];
 }
 
 function updateCardTitle(card: HTMLElement): void {

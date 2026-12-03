@@ -10,8 +10,8 @@ const repoInitializerApi: RepoInitializerApi = {
   saveConfiguration: async (configuration) => {
     await ipcRenderer.invoke("configuration:save", configuration);
   },
-  startTerminals: async (configuration) => {
-    await ipcRenderer.invoke("terminals:start", configuration);
+  startTerminals: async (configuration, terminalIds) => {
+    await ipcRenderer.invoke("terminals:start", configuration, terminalIds);
   },
   stopTerminals: async () => {
     await ipcRenderer.invoke("terminals:stop");

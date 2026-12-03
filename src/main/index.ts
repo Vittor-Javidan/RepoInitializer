@@ -86,6 +86,15 @@ function isFileNotFound(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
+function isTerminalIds(value: unknown, commandCount: number): value is string[] {
+  return Array.isArray(value)
+    && value.length === commandCount
+    && value.every((terminalId: unknown) => (
+      typeof terminalId === "string" && terminalId.trim().length > 0
+    ))
+    && new Set(value).size === value.length;
+}
+
 async function readConfiguration(): Promise<AppConfiguration> {
   try {
     const contents = await readFile(getConfigurationPath(), "utf8");
@@ -110,11 +119,14 @@ function registerIpcHandlers(): void {
     }
     await writeFile(getConfigurationPath(), JSON.stringify(value, null, 2), "utf8");
   });
-  ipcMain.handle("terminals:start", (_event, value: unknown) => {
+  ipcMain.handle("terminals:start", (_event, value: unknown, terminalIds: unknown) => {
     if (!isAppConfiguration(value)) {
       throw new TypeError("A configuração enviada possui um formato inválido.");
     }
-    return terminalManager.start(value);
+    if (!isTerminalIds(terminalIds, value.commands.length)) {
+      throw new TypeError("Os identificadores dos cartões de terminal são inválidos.");
+    }
+    return terminalManager.start(value, terminalIds);
   });
   ipcMain.handle("terminals:stop", () => terminalManager.stop());
   ipcMain.handle("terminals:state", () => terminalManager.getState());

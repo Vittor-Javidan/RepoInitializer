@@ -13,10 +13,16 @@ const PORT_PROBE_TIMEOUT_MS = 1_000;
 const PROCESS_SHUTDOWN_TIMEOUT_MS = 5_000;
 const STARTUP_TIMEOUT_MS = 120_000;
 
+interface TerminalRunCommand {
+  terminal: TerminalConfiguration;
+  terminalId: string;
+}
+
 export class TerminalManager {
   private readonly activeProcesses = new Map<ChildProcess, TerminalConfiguration>();
   private readonly listeners = new Set<(update: TerminalStateUpdate) => void>();
   private isStarting = false;
+  private isCleaningUp = false;
   private startupAbortController: AbortController | undefined;
   private startupPromise: Promise<void> | undefined;
   private state: TerminalRunState = "idle";
@@ -28,26 +34,52 @@ export class TerminalManager {
   private handleProcessClose(
     child: ChildProcess,
     terminal: TerminalConfiguration,
+    terminalId: string,
     code: number | null,
     signal: NodeJS.Signals | null
   ): void {
     this.activeProcesses.delete(child);
-    if (this.isStarting || this.state === "stopping") {
+    if (
+      this.isCleaningUp
+      || this.state === "stopping"
+      || this.startupAbortController?.signal.aborted
+    ) {
+      return;
+    }
+
+    const reachedExpectedExit = terminal.readiness === "exit" && code === 0 && signal === null;
+    this.notifyTerminalUpdate(terminalId, {
+      terminalStatus: reachedExpectedExit ? "ready" : "failed"
+    });
+    if (this.isStarting) {
       return;
     }
 
     const detail = signal ? `sinal ${signal}` : `código ${code ?? "desconhecido"}`;
-    const isError = code !== 0 || signal !== null;
     this.notify({
       state: this.activeProcesses.size > 0 ? "running" : "idle",
-      message: `O comando "${terminal.command}" encerrou (${detail}).`,
-      isError
+      message: reachedExpectedExit
+        ? `O comando "${terminal.command}" terminou com sucesso (${detail}).`
+        : `O comando "${terminal.command}" encerrou (${detail}) sem manter o resultado esperado.`,
+      isError: !reachedExpectedExit
     });
   }
 
   private notify(update: TerminalStateUpdate): void {
     this.state = update.state;
     this.listeners.forEach((listener) => listener(update));
+  }
+
+  private notifyTerminalUpdate(
+    terminalId: string,
+    update: Pick<TerminalStateUpdate, "output" | "terminalStatus">
+  ): void {
+    const terminalUpdate: TerminalStateUpdate = {
+      state: this.state,
+      terminalId,
+      ...update
+    };
+    this.listeners.forEach((listener) => listener(terminalUpdate));
   }
 
   onStateChange(listener: (update: TerminalStateUpdate) => void): () => void {
@@ -60,22 +92,27 @@ export class TerminalManager {
 
   private async runStart(
     configuration: AppConfiguration,
+    terminalIds: string[],
     controller: AbortController
   ): Promise<void> {
     try {
-      const stages = await validateConfiguration(configuration);
+      const stages = await validateConfiguration(configuration, terminalIds);
       for (const stage of stages) {
         if (controller.signal.aborted) {
           throw new Error("A inicialização dos terminais foi cancelada.");
         }
         await Promise.all(
-          stage.map((terminal) => this.startCommand(terminal, controller.signal))
+          stage.map(({ terminal, terminalId }) => (
+            this.startCommand(terminal, terminalId, controller.signal)
+          ))
         );
       }
       this.isStarting = false;
       this.notify({ state: this.activeProcesses.size > 0 ? "running" : "idle" });
     } catch (error) {
+      this.isCleaningUp = true;
       const cleanupErrors = await this.stopActiveProcesses();
+      this.isCleaningUp = false;
       this.isStarting = false;
       this.notify({ state: this.activeProcesses.size > 0 ? "running" : "idle" });
       const cleanupMessage = cleanupErrors.length > 0
@@ -90,29 +127,34 @@ export class TerminalManager {
     }
   }
 
-  start(configuration: AppConfiguration): Promise<void> {
+  start(configuration: AppConfiguration, terminalIds: string[]): Promise<void> {
     if (process.platform !== "win32") {
       throw new Error("A execução dos terminais está disponível apenas no Windows.");
     }
     if (this.state !== "idle" || this.activeProcesses.size > 0) {
       throw new Error("Já existe uma sequência de terminais em execução.");
     }
+    if (terminalIds.length !== configuration.commands.length) {
+      throw new Error("Os identificadores dos cartões de terminal são inválidos.");
+    }
 
     const controller = new AbortController();
     this.startupAbortController = controller;
     this.isStarting = true;
     this.notify({ state: "starting" });
-    this.startupPromise = this.runStart(configuration, controller);
+    this.startupPromise = this.runStart(configuration, terminalIds, controller);
     return this.startupPromise;
   }
 
   private startCommand(
     terminal: TerminalConfiguration,
+    terminalId: string,
     signal: AbortSignal
   ): Promise<void> {
     const command = terminal.command.trim();
     const workingDirectory = terminal.path.trim();
     let child: ChildProcess;
+    this.notifyTerminalUpdate(terminalId, { terminalStatus: "starting" });
     try {
       child = spawn(
         process.env.ComSpec ?? "cmd.exe",
@@ -124,13 +166,26 @@ export class TerminalManager {
         }
       );
     } catch (error) {
+      this.notifyTerminalUpdate(terminalId, { terminalStatus: "failed" });
       throw new Error(
         `Não foi possível iniciar "${command}" em "${workingDirectory}": ${getErrorMessage(error)}`
       );
     }
 
     this.activeProcesses.set(child, terminal);
+    const forwardOutput = (chunk: Buffer): void => {
+      this.notifyTerminalUpdate(terminalId, { output: chunk.toString("utf8") });
+    };
+    child.stdout?.on("data", forwardOutput);
+    child.stderr?.on("data", forwardOutput);
     child.on("error", (error) => {
+      if (
+        this.state !== "stopping"
+        && !this.isCleaningUp
+        && !this.startupAbortController?.signal.aborted
+      ) {
+        this.notifyTerminalUpdate(terminalId, { terminalStatus: "failed" });
+      }
       if (!this.isStarting && this.state !== "stopping") {
         this.notify({
           state: this.activeProcesses.size > 0 ? "running" : "idle",
@@ -140,10 +195,21 @@ export class TerminalManager {
       }
     });
     child.once("close", (code, signal) => {
-      this.handleProcessClose(child, terminal, code, signal);
+      child.stdout?.removeListener("data", forwardOutput);
+      child.stderr?.removeListener("data", forwardOutput);
+      this.handleProcessClose(child, terminal, terminalId, code, signal);
     });
 
-    return waitForReadiness(child, terminal, signal);
+    return waitForReadiness(child, terminal, signal)
+      .then(() => {
+        this.notifyTerminalUpdate(terminalId, { terminalStatus: "ready" });
+      })
+      .catch((error: unknown) => {
+        if (!signal.aborted && this.state !== "stopping" && !this.isCleaningUp) {
+          this.notifyTerminalUpdate(terminalId, { terminalStatus: "failed" });
+        }
+        throw error;
+      });
   }
 
   async stop(): Promise<void> {
@@ -186,12 +252,19 @@ export class TerminalManager {
   }
 }
 
-function getCommandStages(commands: TerminalConfiguration[]): TerminalConfiguration[][] {
-  const stages = new Map<number, TerminalConfiguration[]>();
-  commands.forEach((command) => {
-    const group = stages.get(command.order) ?? [];
+function getCommandStages(
+  commands: TerminalConfiguration[],
+  terminalIds: string[]
+): TerminalRunCommand[][] {
+  const stages = new Map<number, TerminalRunCommand[]>();
+  commands.forEach((terminal, index) => {
+    const command: TerminalRunCommand = {
+      terminal,
+      terminalId: terminalIds[index]
+    };
+    const group = stages.get(terminal.order) ?? [];
     group.push(command);
-    stages.set(command.order, group);
+    stages.set(terminal.order, group);
   });
   return Array.from(stages.entries())
     .sort(([left], [right]) => left - right)
@@ -258,8 +331,9 @@ async function terminateProcessTree(child: ChildProcess): Promise<void> {
 }
 
 async function validateConfiguration(
-  configuration: AppConfiguration
-): Promise<TerminalConfiguration[][]> {
+  configuration: AppConfiguration,
+  terminalIds: string[]
+): Promise<TerminalRunCommand[][]> {
   if (configuration.commands.length === 0) {
     throw new Error("Adicione pelo menos um terminal antes de iniciar.");
   }
@@ -295,7 +369,7 @@ async function validateConfiguration(
     }
   }
 
-  return getCommandStages(configuration.commands);
+  return getCommandStages(configuration.commands, terminalIds);
 }
 
 function waitForProcessClose(child: ChildProcess): Promise<void> {

@@ -5,7 +5,14 @@ directories:
 files:
   - out/**/*
   - package.json
+extraResources:
+  - from: assets
+    to: assets
+    filter:
+      - app.ico
+      - tray.png
 win:
+  icon: assets/app.ico
   target:
     - nsis
   artifactName: "${productName}-Setup-${version}-${arch}.${ext}"

@@ -3,16 +3,20 @@ import {
   isReadinessMode,
   type AppConfiguration,
   type ReadinessMode,
-  type TerminalConfiguration
+  type TerminalConfiguration,
+  type TerminalRunState,
+  type TerminalStateUpdate
 } from "../shared/configuration";
 
 let cards: HTMLElement[] = [];
 const stageRoot = getElement<HTMLDivElement>("#stages");
 const emptyState = getElement<HTMLDivElement>("#empty-state");
 const startupToggle = getElement<HTMLInputElement>("#startup-toggle");
+const startButton = getElement<HTMLButtonElement>("#start-terminals");
 const saveButton = getElement<HTMLButtonElement>("#save-button");
 const toast = getElement<HTMLDivElement>("#toast");
 const toastMessage = getElement<HTMLSpanElement>("#toast-message");
+let terminalRunState: TerminalRunState = "idle";
 let toastTimer: number | undefined;
 
 function addTerminal(): void {
@@ -32,6 +36,14 @@ function addTerminal(): void {
 
 function bindEvents(): void {
   getElement<HTMLButtonElement>("#add-terminal").addEventListener("click", addTerminal);
+  startButton.addEventListener("click", () => {
+    if (terminalRunState === "running") {
+      void stopTerminals();
+    } else if (terminalRunState === "idle") {
+      void startTerminals();
+    }
+  });
+  window.repoInitializer.onTerminalStateChange(handleTerminalStateUpdate);
 
   stageRoot.addEventListener("input", (event: Event) => {
     const target = event.target;
@@ -148,6 +160,19 @@ function getElement<T extends HTMLElement>(selector: string, root: ParentNode = 
   return element;
 }
 
+function getFormConfiguration(): AppConfiguration {
+  return {
+    startupEnabled: startupToggle.checked,
+    commands: cards.map((card) => ({
+      path: getCardField<HTMLInputElement>(card, "path").value.trim(),
+      command: getCardField<HTMLInputElement>(card, "command").value.trim(),
+      order: Number(getCardField<HTMLInputElement>(card, "order").value),
+      readiness: getReadiness(card),
+      readinessValue: getCardField<HTMLInputElement>(card, "readiness-value").value.trim()
+    }))
+  };
+}
+
 function getOrder(card: HTMLElement): number {
   const order = Number(getCardField<HTMLInputElement>(card, "order").value);
   return Number.isInteger(order) && order > 0 ? order : 1;
@@ -159,6 +184,13 @@ function getReadiness(card: HTMLElement): ReadinessMode {
     throw new TypeError("O critério de prontidão selecionado é inválido.");
   }
   return readiness;
+}
+
+function handleTerminalStateUpdate(update: TerminalStateUpdate): void {
+  updateTerminalAction(update.state);
+  if (update.message) {
+    showToast(update.message, update.isError ?? false);
+  }
 }
 
 async function initialize(): Promise<void> {
@@ -174,6 +206,18 @@ async function initialize(): Promise<void> {
   updateStartupCaption();
   renderStages();
   bindEvents();
+  try {
+    updateTerminalAction(await window.repoInitializer.getTerminalState());
+  } catch (error) {
+    console.error("Não foi possível consultar o estado dos terminais.", error);
+    showToast("Não foi possível consultar o estado dos terminais.", true);
+  }
+}
+
+function markSaved(): void {
+  saveButton.classList.add("is-saved");
+  getElement<HTMLSpanElement>("span", saveButton).textContent = "Configuração salva";
+  saveButton.setAttribute("aria-label", "Configuração salva");
 }
 
 function markUnsaved(): void {
@@ -241,28 +285,15 @@ async function saveConfiguration(): Promise<void> {
     return;
   }
 
-  const configuration: AppConfiguration = {
-    startupEnabled: startupToggle.checked,
-    commands: cards.map((card) => ({
-      path: getCardField<HTMLInputElement>(card, "path").value.trim(),
-      command: getCardField<HTMLInputElement>(card, "command").value.trim(),
-      order: Number(getCardField<HTMLInputElement>(card, "order").value),
-      readiness: getReadiness(card),
-      readinessValue: getCardField<HTMLInputElement>(card, "readiness-value").value.trim()
-    }))
-  };
-
   try {
-    await window.repoInitializer.saveConfiguration(configuration);
+    await window.repoInitializer.saveConfiguration(getFormConfiguration());
   } catch (error) {
     console.error("Não foi possível salvar a configuração local.", error);
     showToast("Falha ao salvar a configuração neste aplicativo.", true);
     return;
   }
 
-  saveButton.classList.add("is-saved");
-  getElement<HTMLSpanElement>("span", saveButton).textContent = "Configuração salva";
-  saveButton.setAttribute("aria-label", "Configuração salva");
+  markSaved();
   showToast("Configuração salva neste aplicativo.");
 }
 
@@ -275,6 +306,39 @@ function showToast(message: string, isError = false): void {
   toast.setAttribute("aria-live", isError ? "assertive" : "polite");
   toast.classList.add("is-visible");
   toastTimer = window.setTimeout(() => toast.classList.remove("is-visible"), 3200);
+}
+
+async function startTerminals(): Promise<void> {
+  if (!validateBeforeSave()) {
+    return;
+  }
+
+  const configuration = getFormConfiguration();
+  try {
+    await window.repoInitializer.saveConfiguration(configuration);
+    markSaved();
+    await window.repoInitializer.startTerminals(configuration);
+    showToast("Os terminais atenderam aos critérios de prontidão.");
+  } catch (error) {
+    console.error("Não foi possível iniciar os terminais.", error);
+    showToast(
+      error instanceof Error ? error.message : "Não foi possível iniciar os terminais.",
+      true
+    );
+  }
+}
+
+async function stopTerminals(): Promise<void> {
+  try {
+    await window.repoInitializer.stopTerminals();
+    showToast("Terminais parados.");
+  } catch (error) {
+    console.error("Não foi possível parar os terminais.", error);
+    showToast(
+      error instanceof Error ? error.message : "Não foi possível parar os terminais.",
+      true
+    );
+  }
 }
 
 function updateCardTitle(card: HTMLElement): void {
@@ -330,6 +394,19 @@ function updateStartupCaption(): void {
   getElement<HTMLElement>("#startup-caption").textContent = startupToggle.checked
     ? "Ativado para esta configuração"
     : "Desativado para esta configuração";
+}
+
+function updateTerminalAction(state: TerminalRunState): void {
+  terminalRunState = state;
+  const labels: Record<TerminalRunState, string> = {
+    idle: "Iniciar terminais",
+    starting: "Iniciando terminais...",
+    running: "Parar terminais",
+    stopping: "Parando terminais..."
+  };
+  startButton.disabled = state === "starting" || state === "stopping";
+  getElement<HTMLSpanElement>("span", startButton).textContent = labels[state];
+  startButton.setAttribute("aria-label", labels[state]);
 }
 
 function validateBeforeSave(): boolean {

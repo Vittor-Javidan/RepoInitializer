@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, Tray } from "electron";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -6,6 +6,12 @@ import {
   isAppConfiguration,
   type AppConfiguration
 } from "../shared/configuration";
+import { TerminalManager } from "./terminal-manager";
+
+const terminalManager = new TerminalManager();
+let mainWindow: BrowserWindow | undefined;
+let tray: Tray | undefined;
+let isQuitting = false;
 
 function createDefaultConfiguration(): AppConfiguration {
   return {
@@ -14,14 +20,32 @@ function createDefaultConfiguration(): AppConfiguration {
   };
 }
 
+function createTray(): void {
+  const trayImage = nativeImage.createFromPath(getAssetPath("tray.png"));
+  if (trayImage.isEmpty()) {
+    throw new Error("Não foi possível carregar o ícone da bandeja do RepoInitializer.");
+  }
+
+  tray = new Tray(trayImage);
+  tray.setToolTip("RepoInitializer");
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: "Abrir RepoInitializer", click: showMainWindow },
+    { type: "separator" },
+    { label: "Sair", click: () => app.quit() }
+  ]));
+  tray.on("click", showMainWindow);
+  tray.on("double-click", showMainWindow);
+}
+
 function createWindow(): BrowserWindow {
-  const mainWindow = new BrowserWindow({
+  const window = new BrowserWindow({
     width: 1180,
     height: 860,
     minWidth: 740,
     minHeight: 620,
     backgroundColor: "#f5f7fb",
     title: "RepoInicializer — Inicialização",
+    icon: getAssetPath("app.ico"),
     webPreferences: {
       preload: join(__dirname, "../preload/index.js"),
       contextIsolation: true,
@@ -31,14 +55,27 @@ function createWindow(): BrowserWindow {
   });
   const rendererUrl = process.env.ELECTRON_RENDERER_URL;
   const loading = rendererUrl
-    ? mainWindow.loadURL(rendererUrl)
-    : mainWindow.loadFile(join(__dirname, "../renderer/index.html"));
+    ? window.loadURL(rendererUrl)
+    : window.loadFile(join(__dirname, "../renderer/index.html"));
 
   void loading.catch((error: unknown) => {
     console.error("Não foi possível abrir a janela do RepoInitializer.", error);
   });
 
-  return mainWindow;
+  window.on("close", (event) => {
+    if (process.platform === "win32" && !isQuitting) {
+      event.preventDefault();
+      window.hide();
+    }
+  });
+  mainWindow = window;
+  return window;
+}
+
+function getAssetPath(fileName: string): string {
+  return app.isPackaged
+    ? join(process.resourcesPath, "assets", fileName)
+    : join(app.getAppPath(), "assets", fileName);
 }
 
 function getConfigurationPath(): string {
@@ -73,22 +110,61 @@ function registerIpcHandlers(): void {
     }
     await writeFile(getConfigurationPath(), JSON.stringify(value, null, 2), "utf8");
   });
+  ipcMain.handle("terminals:start", (_event, value: unknown) => {
+    if (!isAppConfiguration(value)) {
+      throw new TypeError("A configuração enviada possui um formato inválido.");
+    }
+    return terminalManager.start(value);
+  });
+  ipcMain.handle("terminals:stop", () => terminalManager.stop());
+  ipcMain.handle("terminals:state", () => terminalManager.getState());
+  terminalManager.onStateChange((update) => {
+    BrowserWindow.getAllWindows().forEach((window) => {
+      if (!window.isDestroyed()) {
+        window.webContents.send("terminals:state-change", update);
+      }
+    });
+  });
+}
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createWindow();
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
 }
 
 app.whenReady()
   .then(() => {
+    app.setAppUserModelId("com.brastecno.repoinitializer");
     registerIpcHandlers();
-    createWindow();
-    app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createWindow();
-      }
-    });
+    if (process.platform === "win32") {
+      createTray();
+    }
+    showMainWindow();
+    app.on("activate", showMainWindow);
   })
   .catch((error: unknown) => {
     console.error("Não foi possível iniciar o RepoInitializer.", error);
     app.quit();
   });
+
+app.on("before-quit", (event) => {
+  if (isQuitting) {
+    return;
+  }
+  event.preventDefault();
+  isQuitting = true;
+  void terminalManager.stop()
+    .catch((error: unknown) => {
+      console.error("Não foi possível encerrar os terminais antes de sair.", error);
+    })
+    .finally(() => app.quit());
+});
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {

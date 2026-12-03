@@ -50,7 +50,7 @@
           <span>Salvar configuração</span>
         </button>
       </div>
-      <div class="sidebar-version">v0.1.0</div>
+      <div class="sidebar-version">v0.2.0</div>
     </aside>
 
     <main class="main-content">
@@ -104,12 +104,20 @@
                 <h2 id="terminals-heading">Seus terminais</h2>
                 <p>Comandos na mesma ordem iniciam juntos.</p>
               </div>
-              <button class="button-secondary" id="add-terminal" type="button">
-                <svg class="plus-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-                  <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-linecap="round"></path>
-                </svg>
-                Adicionar terminal
-              </button>
+              <div class="section-actions">
+                <button class="button-primary" id="start-terminals" type="button" aria-label="Iniciar terminais">
+                  <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <path d="M6.5 4.5v11l9-5.5-9-5.5Z" fill="currentColor"></path>
+                  </svg>
+                  <span>Iniciar terminais</span>
+                </button>
+                <button class="button-secondary" id="add-terminal" type="button">
+                  <svg class="plus-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-linecap="round"></path>
+                  </svg>
+                  Adicionar terminal
+                </button>
+              </div>
             </div>
 
             <div class="stages" id="stages" aria-live="polite"></div>

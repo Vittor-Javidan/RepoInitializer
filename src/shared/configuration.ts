@@ -13,9 +13,21 @@ export interface AppConfiguration {
   commands: TerminalConfiguration[];
 }
 
+export type TerminalRunState = "idle" | "starting" | "running" | "stopping";
+
+export interface TerminalStateUpdate {
+  state: TerminalRunState;
+  message?: string;
+  isError?: boolean;
+}
+
 export interface RepoInitializerApi {
   loadConfiguration: () => Promise<AppConfiguration>;
   saveConfiguration: (configuration: AppConfiguration) => Promise<void>;
+  startTerminals: (configuration: AppConfiguration) => Promise<void>;
+  stopTerminals: () => Promise<void>;
+  getTerminalState: () => Promise<TerminalRunState>;
+  onTerminalStateChange: (listener: (update: TerminalStateUpdate) => void) => () => void;
 }
 
 export const DEFAULT_CONFIGURATION: AppConfiguration = {

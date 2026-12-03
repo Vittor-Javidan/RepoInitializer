@@ -324,6 +324,13 @@
       transform: translateY(-1px);
     }
 
+    .button-primary:disabled,
+    .button-secondary:disabled {
+      cursor: wait;
+      opacity: .7;
+      transform: none;
+    }
+
     .button-primary.is-saved {
       background: #258f71;
       box-shadow: 0 5px 12px rgba(40, 169, 130, .16);
@@ -439,6 +446,13 @@
       justify-content: space-between;
       gap: 14px;
       margin-bottom: 18px;
+    }
+
+    .section-actions {
+      display: flex;
+      flex: 0 0 auto;
+      align-items: center;
+      gap: 8px;
     }
 
     .section-kicker {
@@ -1159,6 +1173,15 @@
       }
 
       .section-heading .button-secondary {
+        align-self: stretch;
+      }
+
+      .section-actions {
+        flex-direction: column;
+        width: 100%;
+      }
+
+      .section-actions button {
         align-self: stretch;
       }
 

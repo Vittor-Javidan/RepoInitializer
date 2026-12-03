@@ -44,6 +44,7 @@ function createWindow(): BrowserWindow {
   const window = new BrowserWindow({
     width: 1180,
     height: 860,
+    show: false,
     minWidth: 740,
     minHeight: 620,
     backgroundColor: "#f5f7fb",
@@ -69,6 +70,12 @@ function createWindow(): BrowserWindow {
     if (process.platform === "win32" && !isQuitting) {
       event.preventDefault();
       window.hide();
+    }
+  });
+  window.once("ready-to-show", () => {
+    if (process.platform === "win32" && !window.isDestroyed() && !window.isVisible()) {
+      window.show();
+      window.minimize();
     }
   });
   mainWindow = window;
@@ -116,13 +123,27 @@ async function readConfiguration(): Promise<AppConfiguration> {
 
 function registerIpcHandlers(): void {
   ipcMain.handle("configuration:load", () => readConfiguration());
-  ipcMain.handle("configuration:save", async (_event, value: unknown): Promise<void> => {
-    if (!isAppConfiguration(value)) {
-      throw new TypeError("A configuração enviada possui um formato inválido.");
+  ipcMain.handle(
+    "configuration:save",
+    async (_event, value: unknown, terminalIds: unknown): Promise<void> => {
+      if (!isAppConfiguration(value)) {
+        throw new TypeError("A configuração enviada possui um formato inválido.");
+      }
+      if (!isTerminalIds(terminalIds, value.commands.length)) {
+        throw new TypeError("Os identificadores dos cartões de terminal são inválidos.");
+      }
+      await writeFile(getConfigurationPath(), JSON.stringify(value, null, 2), "utf8");
+      terminalManager.setRestartOnFailure(value.restartAllOnFailure);
+      terminalManager.configureRepositoryMonitoring(value, terminalIds);
+      synchronizeStartupSetting(value.startupEnabled);
     }
-    await writeFile(getConfigurationPath(), JSON.stringify(value, null, 2), "utf8");
-    terminalManager.setRestartOnFailure(value.restartAllOnFailure);
-    synchronizeStartupSetting(value.startupEnabled);
+  );
+  ipcMain.handle("terminals:register-ids", async (_event, terminalIds: unknown): Promise<void> => {
+    const configuration = await readConfiguration();
+    if (!isTerminalIds(terminalIds, configuration.commands.length)) {
+      throw new TypeError("Os identificadores dos cartões de terminal são inválidos.");
+    }
+    terminalManager.registerTerminalIds(terminalIds);
   });
   ipcMain.handle("terminals:start", (_event, value: unknown, terminalIds: unknown) => {
     if (!isAppConfiguration(value)) {
@@ -156,14 +177,13 @@ function showMainWindow(): void {
 }
 
 function synchronizeStartupSetting(startupEnabled: boolean): void {
-  if (process.platform !== "win32") {
+  if (!app.isPackaged || process.platform !== "win32") {
     return;
   }
 
   app.setLoginItemSettings({
     openAtLogin: startupEnabled,
-    path: app.getPath("exe"),
-    args: app.isPackaged ? [] : [app.getAppPath()]
+    path: app.getPath("exe")
   });
 }
 
@@ -172,6 +192,7 @@ app.whenReady()
     app.setAppUserModelId("com.brastecno.repoinitializer");
     try {
       const configuration = await readConfiguration();
+      terminalManager.configureRepositoryMonitoring(configuration);
       synchronizeStartupSetting(configuration.startupEnabled);
     } catch (error) {
       console.error("Não foi possível configurar a inicialização do RepoInitializer com o Windows.", error);
@@ -180,7 +201,11 @@ app.whenReady()
     if (process.platform === "win32") {
       createTray();
     }
-    showMainWindow();
+    if (process.platform === "win32") {
+      createWindow();
+    } else {
+      showMainWindow();
+    }
     app.on("activate", showMainWindow);
   })
   .catch((error: unknown) => {

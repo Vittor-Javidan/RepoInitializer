@@ -3,6 +3,7 @@ export type ReadinessMode = "port" | "output" | "exit";
 export interface TerminalConfiguration {
   path: string;
   command: string;
+  repositoryUrl: string;
   order: number;
   readiness: ReadinessMode;
   readinessValue: string;
@@ -15,7 +16,7 @@ export interface AppConfiguration {
   commands: TerminalConfiguration[];
 }
 
-export type TerminalRunState = "idle" | "starting" | "running" | "stopping";
+export type TerminalRunState = "idle" | "starting" | "running" | "stopping" | "updating";
 export type TerminalCardStatus = "starting" | "ready" | "failed";
 
 export interface TerminalStateUpdate {
@@ -29,7 +30,8 @@ export interface TerminalStateUpdate {
 
 export interface RepoInitializerApi {
   loadConfiguration: () => Promise<AppConfiguration>;
-  saveConfiguration: (configuration: AppConfiguration) => Promise<void>;
+  saveConfiguration: (configuration: AppConfiguration, terminalIds: string[]) => Promise<void>;
+  registerTerminalIds: (terminalIds: string[]) => Promise<void>;
   startTerminals: (configuration: AppConfiguration, terminalIds: string[]) => Promise<void>;
   stopTerminals: () => Promise<void>;
   getTerminalState: () => Promise<TerminalRunState>;
@@ -44,6 +46,7 @@ export const DEFAULT_CONFIGURATION: AppConfiguration = {
     {
       path: "E:\\Projetos\\api-local",
       command: "npm run dev",
+      repositoryUrl: "",
       order: 1,
       readiness: "port",
       readinessValue: "2999"
@@ -51,6 +54,7 @@ export const DEFAULT_CONFIGURATION: AppConfiguration = {
     {
       path: "E:\\Projetos\\worker-fila",
       command: "npm run worker",
+      repositoryUrl: "",
       order: 1,
       readiness: "output",
       readinessValue: "Worker pronto"
@@ -58,6 +62,7 @@ export const DEFAULT_CONFIGURATION: AppConfiguration = {
     {
       path: "E:\\Projetos\\painel-web",
       command: "npm run dev",
+      repositoryUrl: "",
       order: 2,
       readiness: "port",
       readinessValue: "3000"
@@ -83,13 +88,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isTerminalConfiguration(value: unknown): value is TerminalConfiguration {
+  return isStoredTerminalConfiguration(value)
+    && typeof value.repositoryUrl === "string";
+}
+
+type StoredTerminalConfiguration = Omit<TerminalConfiguration, "repositoryUrl"> & {
+  repositoryUrl?: string;
+};
+
+function isStoredTerminalConfiguration(value: unknown): value is StoredTerminalConfiguration {
   return isRecord(value)
     && typeof value.path === "string"
     && typeof value.command === "string"
     && Number.isInteger(value.order)
     && Number(value.order) > 0
     && isReadinessMode(value.readiness)
-    && typeof value.readinessValue === "string";
+    && typeof value.readinessValue === "string"
+    && (value.repositoryUrl === undefined || typeof value.repositoryUrl === "string");
 }
 
 export function normalizeAppConfiguration(value: unknown): AppConfiguration | undefined {
@@ -101,7 +116,7 @@ export function normalizeAppConfiguration(value: unknown): AppConfiguration | un
     || (value.restartAllOnFailure !== undefined
       && typeof value.restartAllOnFailure !== "boolean")
     || !Array.isArray(value.commands)
-    || !value.commands.every(isTerminalConfiguration)
+    || !value.commands.every(isStoredTerminalConfiguration)
   ) {
     return undefined;
   }
@@ -110,6 +125,9 @@ export function normalizeAppConfiguration(value: unknown): AppConfiguration | un
     startupEnabled: value.startupEnabled,
     autoStartTerminals: value.autoStartTerminals === true,
     restartAllOnFailure: value.restartAllOnFailure === true,
-    commands: value.commands
+    commands: value.commands.map((command) => ({
+      ...command,
+      repositoryUrl: command.repositoryUrl ?? ""
+    }))
   };
 }

@@ -903,6 +903,11 @@
       font-size: 10px;
     }
 
+    .repository-url-input input {
+      font-family: Consolas, "Cascadia Code", monospace;
+      font-size: 9.5px;
+    }
+
     .command-prompt {
       color: #8691a3;
       font-family: Consolas, monospace;

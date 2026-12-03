@@ -7,8 +7,11 @@ import type {
 
 const repoInitializerApi: RepoInitializerApi = {
   loadConfiguration: async () => ipcRenderer.invoke("configuration:load"),
-  saveConfiguration: async (configuration) => {
-    await ipcRenderer.invoke("configuration:save", configuration);
+  saveConfiguration: async (configuration, terminalIds) => {
+    await ipcRenderer.invoke("configuration:save", configuration, terminalIds);
+  },
+  registerTerminalIds: async (terminalIds) => {
+    await ipcRenderer.invoke("terminals:register-ids", terminalIds);
   },
   startTerminals: async (configuration, terminalIds) => {
     await ipcRenderer.invoke("terminals:start", configuration, terminalIds);

@@ -29,6 +29,7 @@ function addTerminal(): void {
   const card = createCommandCard({
     path: "",
     command: "",
+    repositoryUrl: "",
     order: nextOrder,
     readiness: "port",
     readinessValue: ""
@@ -149,6 +150,7 @@ function createCommandCard(command: TerminalConfiguration): HTMLElement {
   clone.dataset.terminalId = String(++nextTerminalId);
   getCardField<HTMLInputElement>(clone, "path").value = command.path;
   getCardField<HTMLInputElement>(clone, "command").value = command.command;
+  getCardField<HTMLInputElement>(clone, "repository-url").value = command.repositoryUrl;
   getCardField<HTMLInputElement>(clone, "order").value = String(command.order);
   getCardField<HTMLSelectElement>(clone, "readiness").value = command.readiness;
   getCardField<HTMLInputElement>(clone, "readiness-value").value = command.readinessValue;
@@ -188,6 +190,7 @@ function getFormConfiguration(): AppConfiguration {
     commands: cards.map((card) => ({
       path: getCardField<HTMLInputElement>(card, "path").value.trim(),
       command: getCardField<HTMLInputElement>(card, "command").value.trim(),
+      repositoryUrl: getCardField<HTMLInputElement>(card, "repository-url").value.trim(),
       order: Number(getCardField<HTMLInputElement>(card, "order").value),
       readiness: getReadiness(card),
       readinessValue: getCardField<HTMLInputElement>(card, "readiness-value").value.trim()
@@ -245,6 +248,12 @@ async function initialize(): Promise<void> {
     showToast("A configuração não pôde ser lida. Os exemplos foram carregados.", true);
   }
   cards = configuration.commands.map(createCommandCard);
+  try {
+    await window.repoInitializer.registerTerminalIds(cards.map(getTerminalId));
+  } catch (error) {
+    console.error("Não foi possível vincular os cartões de terminal.", error);
+    showToast("Não foi possível vincular os cartões de terminal ao monitoramento.", true);
+  }
   startupToggle.checked = configuration.startupEnabled;
   autoStartTerminalsToggle.checked = configuration.autoStartTerminals;
   restartAllToggle.checked = configuration.restartAllOnFailure;
@@ -341,7 +350,7 @@ async function saveConfiguration(): Promise<void> {
   }
 
   try {
-    await window.repoInitializer.saveConfiguration(getFormConfiguration());
+    await window.repoInitializer.saveConfiguration(getFormConfiguration(), cards.map(getTerminalId));
   } catch (error) {
     console.error("Não foi possível salvar a configuração local.", error);
     showToast("Falha ao salvar a configuração neste aplicativo.", true);
@@ -370,7 +379,7 @@ async function startTerminals(): Promise<void> {
 
   const configuration = getFormConfiguration();
   try {
-    await window.repoInitializer.saveConfiguration(configuration);
+    await window.repoInitializer.saveConfiguration(configuration, cards.map(getTerminalId));
     markSaved();
     cards.forEach(resetTerminalCard);
     await window.repoInitializer.startTerminals(configuration, cards.map(getTerminalId));
@@ -469,9 +478,10 @@ function updateTerminalAction(state: TerminalRunState): void {
     idle: "Iniciar terminais",
     starting: "Cancelar inicialização",
     running: "Parar terminais",
-    stopping: "Parando terminais..."
+    stopping: "Parando terminais...",
+    updating: "Atualizando repositórios..."
   };
-  startButton.disabled = state === "stopping";
+  startButton.disabled = state === "stopping" || state === "updating";
   getElement<HTMLSpanElement>("span", startButton).textContent = labels[state];
   startButton.setAttribute("aria-label", labels[state]);
 }

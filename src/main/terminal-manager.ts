@@ -11,6 +11,8 @@ import type {
 const PORT_POLL_INTERVAL_MS = 500;
 const PORT_PROBE_TIMEOUT_MS = 1_000;
 const PROCESS_SHUTDOWN_TIMEOUT_MS = 5_000;
+const REPOSITORY_POLL_INTERVAL_MS = 60_000;
+const GIT_COMMAND_TIMEOUT_MS = 120_000;
 const STARTUP_RETRY_INTERVAL_MS = 60_000;
 const STARTUP_TIMEOUT_MS = 120_000;
 
@@ -19,24 +21,355 @@ interface TerminalRunCommand {
   terminalId: string;
 }
 
+interface RepositoryHead {
+  hash: string;
+  ref: string;
+}
+
+interface RepositoryMonitor {
+  terminal: TerminalConfiguration;
+  terminalId: string | undefined;
+  index: number;
+  interval: NodeJS.Timeout | undefined;
+  isChecking: boolean;
+  lastHash: string | undefined;
+}
+
+interface RepositoryUpdateRequest extends RepositoryHead {
+  monitor: RepositoryMonitor;
+}
+
 class TerminalStartupCleanupError extends Error {}
 
 export class TerminalManager {
   private readonly activeProcesses = new Map<ChildProcess, TerminalConfiguration>();
   private readonly listeners = new Set<(update: TerminalStateUpdate) => void>();
+  private readonly pendingRepositoryUpdates = new Map<RepositoryMonitor, RepositoryUpdateRequest>();
+  private readonly repositoryMonitors = new Set<RepositoryMonitor>();
+  private readonly repositoryUpdatesRequired = new Set<RepositoryMonitor>();
   private isStarting = false;
   private isCleaningUp = false;
   private recoveryConfiguration: AppConfiguration | undefined;
   private recoveryPromise: Promise<void> | undefined;
   private recoveryTerminalIds: string[] | undefined;
   private recoveryCancelled = false;
+  private repositoryConfiguration: AppConfiguration | undefined;
+  private repositoryRestartCancelled = false;
+  private repositoryUpdatePromise: Promise<void> | undefined;
   private restartAllOnFailure = false;
+  private shouldRestartAfterRepositoryUpdate = false;
+  private stopPromise: Promise<void> | undefined;
   private startupAbortController: AbortController | undefined;
   private startupPromise: Promise<void> | undefined;
   private state: TerminalRunState = "idle";
 
   getState(): TerminalRunState {
     return this.state;
+  }
+
+  configureRepositoryMonitoring(
+    configuration: AppConfiguration,
+    terminalIds?: string[]
+  ): void {
+    if (terminalIds && terminalIds.length !== configuration.commands.length) {
+      throw new Error("Os identificadores dos cartões de terminal são inválidos.");
+    }
+
+    const previousMonitors = Array.from(this.repositoryMonitors);
+    const nextMonitors = new Set<RepositoryMonitor>();
+    const newMonitors: RepositoryMonitor[] = [];
+
+    configuration.commands.forEach((terminal, index) => {
+      const repositoryUrl = terminal.repositoryUrl.trim();
+      if (!repositoryUrl) {
+        return;
+      }
+
+      const terminalId = terminalIds?.[index];
+      const matchesRepository = (monitor: RepositoryMonitor): boolean => (
+        monitor.terminal.path === terminal.path
+        && monitor.terminal.repositoryUrl.trim() === repositoryUrl
+      );
+      const existingMonitor = previousMonitors.find((monitor) => (
+        !nextMonitors.has(monitor)
+        && matchesRepository(monitor)
+        && monitor.index === index
+        && monitor.terminalId === terminalId
+      )) ?? previousMonitors.find((monitor) => (
+        !nextMonitors.has(monitor)
+        && matchesRepository(monitor)
+        && monitor.index === index
+      )) ?? previousMonitors.find((monitor) => (
+        !nextMonitors.has(monitor)
+        && matchesRepository(monitor)
+        && monitor.terminalId === terminalId
+      )) ?? previousMonitors.find((monitor) => (
+        !nextMonitors.has(monitor) && matchesRepository(monitor)
+      ));
+
+      if (existingMonitor) {
+        existingMonitor.terminal = { ...terminal };
+        existingMonitor.terminalId = terminalId ?? existingMonitor.terminalId;
+        existingMonitor.index = index;
+        nextMonitors.add(existingMonitor);
+        return;
+      }
+
+      const monitor: RepositoryMonitor = {
+        terminal: { ...terminal },
+        terminalId,
+        index,
+        interval: undefined,
+        isChecking: false,
+        lastHash: undefined
+      };
+      monitor.interval = setInterval(
+        () => void this.pollRepository(monitor),
+        REPOSITORY_POLL_INTERVAL_MS
+      );
+      nextMonitors.add(monitor);
+      newMonitors.push(monitor);
+    });
+
+    previousMonitors.forEach((monitor) => {
+      if (!nextMonitors.has(monitor)) {
+        if (monitor.interval) {
+          clearInterval(monitor.interval);
+        }
+        this.pendingRepositoryUpdates.delete(monitor);
+        this.repositoryUpdatesRequired.delete(monitor);
+      }
+    });
+
+    this.repositoryMonitors.clear();
+    nextMonitors.forEach((monitor) => this.repositoryMonitors.add(monitor));
+    newMonitors.forEach((monitor) => void this.pollRepository(monitor));
+
+    this.repositoryConfiguration = {
+      ...configuration,
+      commands: configuration.commands.map((terminal) => ({ ...terminal }))
+    };
+    this.recoveryConfiguration = this.repositoryConfiguration;
+    if (terminalIds) {
+      this.recoveryTerminalIds = [...terminalIds];
+    }
+    this.restartAllOnFailure = configuration.restartAllOnFailure;
+  }
+
+  registerTerminalIds(terminalIds: string[]): void {
+    if (
+      !this.repositoryConfiguration
+      || terminalIds.length !== this.repositoryConfiguration.commands.length
+    ) {
+      throw new Error("Os identificadores dos cartões de terminal são inválidos.");
+    }
+
+    this.recoveryTerminalIds = [...terminalIds];
+    this.repositoryMonitors.forEach((monitor) => {
+      monitor.terminalId = terminalIds[monitor.index];
+    });
+  }
+
+  private async pollRepository(monitor: RepositoryMonitor): Promise<void> {
+    if (!this.repositoryMonitors.has(monitor) || monitor.isChecking) {
+      return;
+    }
+
+    monitor.isChecking = true;
+    try {
+      const head = await getRepositoryHead(monitor.terminal.repositoryUrl.trim());
+      if (!this.repositoryMonitors.has(monitor)) {
+        return;
+      }
+      if (monitor.lastHash === undefined) {
+        monitor.lastHash = head.hash;
+        return;
+      }
+
+      if (head.hash !== monitor.lastHash) {
+        this.queueRepositoryUpdate({ monitor, ...head });
+      }
+    } catch (error) {
+      if (this.repositoryMonitors.has(monitor)) {
+        this.notify({
+          state: this.state,
+          message: `Não foi possível consultar o repositório Git configurado para "${monitor.terminal.path}": ${getErrorMessage(error)}`,
+          isError: true
+        });
+      }
+    } finally {
+      monitor.isChecking = false;
+    }
+  }
+
+  private queueRepositoryUpdate(update: RepositoryUpdateRequest): void {
+    if (!this.repositoryMonitors.has(update.monitor)) {
+      return;
+    }
+
+    this.pendingRepositoryUpdates.set(update.monitor, update);
+    this.repositoryUpdatesRequired.add(update.monitor);
+    if (this.state === "starting" || this.state === "running") {
+      this.shouldRestartAfterRepositoryUpdate = true;
+      this.repositoryRestartCancelled = false;
+    }
+    if (this.repositoryUpdatePromise) {
+      return;
+    }
+
+    this.startRepositoryUpdateWorker();
+  }
+
+  private startRepositoryUpdateWorker(): void {
+    if (this.repositoryUpdatePromise) {
+      return;
+    }
+
+    const updatePromise = this.processPendingRepositoryUpdates();
+    this.repositoryUpdatePromise = updatePromise;
+    void updatePromise.then(
+      () => this.finishRepositoryUpdateWorker(updatePromise),
+      (error: unknown) => {
+        this.notify({
+          state: this.activeProcesses.size > 0 ? "running" : "idle",
+          message: `Falha ao atualizar os repositórios Git: ${getErrorMessage(error)}`,
+          isError: true
+        });
+        this.finishRepositoryUpdateWorker(updatePromise);
+      }
+    );
+  }
+
+  private finishRepositoryUpdateWorker(updatePromise: Promise<void>): void {
+    if (this.repositoryUpdatePromise !== updatePromise) {
+      return;
+    }
+    this.repositoryUpdatePromise = undefined;
+    this.startRepositoryUpdateWorker();
+  }
+
+  private async processPendingRepositoryUpdates(): Promise<void> {
+    const stopRequired = this.activeProcesses.size > 0
+      || this.state === "starting"
+      || this.state === "running"
+      || this.state === "stopping";
+
+    try {
+      if (stopRequired) {
+        await this.stopForRepositoryUpdate();
+      }
+
+      this.notify({
+        state: "updating",
+        message: "Alteração remota detectada. Atualizando os repositórios Git."
+      });
+
+      while (this.pendingRepositoryUpdates.size > 0) {
+        const updates = Array.from(this.pendingRepositoryUpdates.values());
+        this.pendingRepositoryUpdates.clear();
+        await Promise.allSettled(
+          updates.map((update) => this.updateRepository(update))
+        );
+      }
+
+      if (this.repositoryUpdatesRequired.size > 0) {
+        this.notify({
+          state: this.activeProcesses.size > 0 ? "running" : "idle",
+          message: "Uma ou mais atualizações Git falharam. Os terminais permanecerão parados e haverá nova tentativa no próximo ciclo.",
+          isError: true
+        });
+        return;
+      }
+
+      const shouldRestart = this.shouldRestartAfterRepositoryUpdate
+        && !this.repositoryRestartCancelled;
+      this.shouldRestartAfterRepositoryUpdate = false;
+      if (shouldRestart) {
+        const configuration = this.recoveryConfiguration;
+        const terminalIds = this.recoveryTerminalIds;
+        if (!configuration || !terminalIds) {
+          this.notify({
+            state: "idle",
+            message: "Os repositórios foram atualizados, mas não foi possível reiniciar os terminais.",
+            isError: true
+          });
+          return;
+        }
+
+        this.notify({
+          state: "idle",
+          message: "Todos os repositórios foram atualizados. Reiniciando os terminais."
+        });
+        await this.startInternal(configuration, terminalIds, true);
+        return;
+      }
+
+      this.notify({
+        state: "idle",
+        message: "Atualização dos repositórios Git concluída."
+      });
+    } catch (error) {
+      this.pendingRepositoryUpdates.clear();
+      if (!this.repositoryRestartCancelled) {
+        this.notify({
+          state: this.activeProcesses.size > 0 ? "running" : "idle",
+          message: `Não foi possível concluir a atualização dos repositórios Git: ${getErrorMessage(error)}`,
+          isError: true
+        });
+      }
+    } finally {
+    }
+  }
+
+  private async updateRepository(update: RepositoryUpdateRequest): Promise<void> {
+    const { monitor, ref, hash } = update;
+    if (!this.repositoryMonitors.has(monitor)) {
+      return;
+    }
+
+    const repositoryUrl = monitor.terminal.repositoryUrl.trim();
+    const workingDirectory = monitor.terminal.path.trim();
+    const forwardOutput = (chunk: string): void => {
+      this.appendRepositoryOutput(monitor, chunk);
+    };
+
+    try {
+      this.appendRepositoryOutput(
+        monitor,
+        `\r\n[RepoInitializer] Alteração remota detectada (${hash.slice(0, 8)}). Atualizando o repositório.\r\n> git fetch ${ref}\r\n`
+      );
+      await runGitCommand(
+        ["fetch", "--no-progress", "--", repositoryUrl, ref],
+        workingDirectory,
+        forwardOutput
+      );
+      this.appendRepositoryOutput(monitor, `\r\n> git pull ${ref}\r\n`);
+      await runGitCommand(
+        ["pull", "--no-edit", "--no-progress", "--", repositoryUrl, ref],
+        workingDirectory,
+        forwardOutput
+      );
+
+      if (this.repositoryMonitors.has(monitor)) {
+        monitor.lastHash = hash;
+        if (!this.pendingRepositoryUpdates.has(monitor)) {
+          this.repositoryUpdatesRequired.delete(monitor);
+        }
+      }
+      this.appendRepositoryOutput(monitor, "\r\n[RepoInitializer] Fetch e pull concluídos.\r\n");
+    } catch (error) {
+      this.appendRepositoryOutput(
+        monitor,
+        `\r\n[RepoInitializer] Falha ao atualizar o repositório: ${getErrorMessage(error)}\r\n`
+      );
+      throw error;
+    }
+  }
+
+  private appendRepositoryOutput(monitor: RepositoryMonitor, output: string): void {
+    if (monitor.terminalId) {
+      this.notifyTerminalUpdate(monitor.terminalId, { output });
+    }
   }
 
   private handleProcessClose(
@@ -241,8 +574,22 @@ export class TerminalManager {
   }
 
   start(configuration: AppConfiguration, terminalIds: string[]): Promise<void> {
+    return this.startInternal(configuration, terminalIds, false);
+  }
+
+  private startInternal(
+    configuration: AppConfiguration,
+    terminalIds: string[],
+    fromRepositoryUpdate: boolean
+  ): Promise<void> {
     if (process.platform !== "win32") {
       throw new Error("A execução dos terminais está disponível apenas no Windows.");
+    }
+    if (
+      !fromRepositoryUpdate
+      && (this.repositoryUpdatePromise || this.repositoryUpdatesRequired.size > 0)
+    ) {
+      throw new Error("Aguarde a conclusão da atualização dos repositórios Git.");
     }
     if (this.state !== "idle" || this.activeProcesses.size > 0) {
       throw new Error("Já existe uma sequência de terminais em execução.");
@@ -251,6 +598,7 @@ export class TerminalManager {
       throw new Error("Os identificadores dos cartões de terminal são inválidos.");
     }
 
+    this.configureRepositoryMonitoring(configuration, terminalIds);
     this.recoveryCancelled = false;
     this.restartAllOnFailure = configuration.restartAllOnFailure;
     this.recoveryConfiguration = {
@@ -365,6 +713,40 @@ export class TerminalManager {
   }
 
   async stop(): Promise<void> {
+    return this.stopInternal(false);
+  }
+
+  private async stopForRepositoryUpdate(): Promise<void> {
+    return this.stopInternal(true);
+  }
+
+  private stopInternal(forRepositoryUpdate: boolean): Promise<void> {
+    if (!forRepositoryUpdate && this.repositoryUpdatePromise) {
+      this.repositoryRestartCancelled = true;
+      this.shouldRestartAfterRepositoryUpdate = false;
+    }
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+
+    const stopPromise = this.performStop();
+    this.stopPromise = stopPromise;
+    void stopPromise.then(
+      () => {
+        if (this.stopPromise === stopPromise) {
+          this.stopPromise = undefined;
+        }
+      },
+      () => {
+        if (this.stopPromise === stopPromise) {
+          this.stopPromise = undefined;
+        }
+      }
+    );
+    return stopPromise;
+  }
+
+  private async performStop(): Promise<void> {
     this.recoveryCancelled = true;
     if (this.isStarting) {
       const controller = this.startupAbortController;
@@ -425,6 +807,100 @@ function getCommandStages(
   return Array.from(stages.entries())
     .sort(([left], [right]) => left - right)
     .map(([, stage]) => stage);
+}
+
+async function getRepositoryHead(repositoryUrl: string): Promise<RepositoryHead> {
+  const output = await runGitCommand([
+    "ls-remote",
+    "--symref",
+    "--",
+    repositoryUrl,
+    "HEAD"
+  ]);
+  const hash = output.match(/^([0-9a-f]+)\s+HEAD$/m)?.[1];
+  const ref = output.match(/^ref:\s+(refs\/heads\/\S+)\s+HEAD$/m)?.[1] ?? "HEAD";
+  if (!hash) {
+    throw new Error("O repositório remoto não informou um commit para HEAD.");
+  }
+  return { hash, ref };
+}
+
+function runGitCommand(
+  args: string[],
+  cwd?: string,
+  onOutput?: (chunk: string) => void
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const commandName = args[0] ?? "comando";
+    const child = spawn("git", args, {
+      cwd,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        GCM_INTERACTIVE: "never",
+        GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh"
+      }
+    });
+    let stdout = "";
+    let settled = false;
+    let timedOut = false;
+    let timeout: NodeJS.Timeout | undefined;
+
+    const finish = (error?: Error): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timeout) {
+        clearTimeout(timeout);
+      }
+      if (error) {
+        reject(error);
+      } else {
+        resolve(stdout);
+      }
+    };
+    const forwardStdout = (chunk: Buffer): void => {
+      const text = chunk.toString("utf8");
+      if (!onOutput) {
+        stdout += text;
+      } else {
+        onOutput(text);
+      }
+    };
+
+    child.stdout?.on("data", forwardStdout);
+    child.stderr?.on("data", (chunk: Buffer) => onOutput?.(chunk.toString("utf8")));
+    child.once("error", (error) => {
+      finish(new Error(`Não foi possível iniciar git ${commandName}: ${error.message}`));
+    });
+    child.once("close", (code, signal) => {
+      if (timedOut) {
+        finish(new Error(`O comando git ${commandName} excedeu o limite de tempo.`));
+        return;
+      }
+      if (code !== 0) {
+        const detail = signal ? `sinal ${signal}` : `código ${code ?? "desconhecido"}`;
+        finish(new Error(`O comando git ${commandName} terminou com ${detail}.`));
+        return;
+      }
+      finish();
+    });
+
+    timeout = setTimeout(() => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
+      timedOut = true;
+      void terminateProcessTree(child).catch((error: unknown) => {
+        finish(new Error(
+          `O comando git ${commandName} excedeu o limite de tempo e não pôde ser encerrado: ${getErrorMessage(error)}`
+        ));
+      });
+    }, GIT_COMMAND_TIMEOUT_MS);
+  });
 }
 
 function getErrorMessage(error: unknown): string {

@@ -338,9 +338,7 @@ function renderStages(): void {
 }
 
 function resetTerminalCard(card: HTMLElement): void {
-  card.classList.remove("is-starting", "is-ready", "is-failed");
-  getElement<HTMLSpanElement>("[data-terminal-status]", card).textContent =
-    "Configurado para inicialização";
+  updateCardStatus(card, "idle");
   getElement<HTMLPreElement>("[data-terminal-output]", card).textContent = "";
 }
 
@@ -408,12 +406,16 @@ async function stopTerminals(): Promise<void> {
 
 function updateCardStatus(card: HTMLElement, status: TerminalCardStatus): void {
   const labels: Record<TerminalCardStatus, string> = {
+    idle: "Configurado para inicialização",
     starting: "Inicializando terminal",
+    updating: "Atualizando repositório",
     ready: "Resultado esperado alcançado",
     failed: "Resultado esperado não alcançado"
   };
-  card.classList.remove("is-starting", "is-ready", "is-failed");
-  card.classList.add(`is-${status}`);
+  card.classList.remove("is-starting", "is-updating", "is-ready", "is-failed");
+  if (status !== "idle") {
+    card.classList.add(`is-${status}`);
+  }
   getElement<HTMLSpanElement>("[data-terminal-status]", card).textContent = labels[status];
 }
 

@@ -582,7 +582,9 @@
     }
 
     .command-card.is-starting,
-    .command-card.is-starting:focus-within {
+    .command-card.is-updating,
+    .command-card.is-starting:focus-within,
+    .command-card.is-updating:focus-within {
       border-color: #f59e0b;
       animation: terminal-starting-glow 1.5s ease-in-out infinite;
     }
@@ -605,11 +607,13 @@
         var(--shadow);
     }
 
-    .command-card.is-starting .command-caption {
+    .command-card.is-starting .command-caption,
+    .command-card.is-updating .command-caption {
       color: #b96c12;
     }
 
-    .command-card.is-starting .caption-dot {
+    .command-card.is-starting .caption-dot,
+    .command-card.is-updating .caption-dot {
       background: #f59e0b;
       box-shadow: 0 0 7px rgba(245, 158, 11, .75);
     }
@@ -654,7 +658,9 @@
       }
 
       .command-card.is-starting,
-      .command-card.is-starting:focus-within {
+      .command-card.is-starting:focus-within,
+      .command-card.is-updating,
+      .command-card.is-updating:focus-within {
         animation: none;
       }
     }

@@ -44,12 +44,13 @@ interface RepositoryUpdateRequest extends RepositoryHead {
 class TerminalStartupCleanupError extends Error {}
 
 export class TerminalManager {
-  private readonly activeProcesses = new Map<ChildProcess, TerminalConfiguration>();
+  private readonly activeProcesses = new Map<ChildProcess, TerminalRunCommand>();
   private readonly listeners = new Set<(update: TerminalStateUpdate) => void>();
   private readonly activeRepositoryUpdates = new Map<RepositoryMonitor, string>();
   private readonly pendingRepositoryUpdates = new Map<RepositoryMonitor, RepositoryUpdateRequest>();
   private readonly repositoryMonitors = new Set<RepositoryMonitor>();
   private readonly repositoryUpdatesRequired = new Set<RepositoryMonitor>();
+  private readonly startupTerminationProcesses = new WeakSet<ChildProcess>();
   private isStarting = false;
   private isCleaningUp = false;
   private recoveryConfiguration: AppConfiguration | undefined;
@@ -272,6 +273,7 @@ export class TerminalManager {
         await this.stopForRepositoryUpdate();
       }
 
+      this.resetTerminalStatuses();
       this.notify({
         state: "updating",
         message: "Alteração remota detectada. Atualizando os repositórios Git."
@@ -347,6 +349,10 @@ export class TerminalManager {
     };
 
     this.activeRepositoryUpdates.set(monitor, hash);
+    if (monitor.terminalId) {
+      this.notifyTerminalUpdate(monitor.terminalId, { terminalStatus: "updating" });
+    }
+    let updateSucceeded = false;
     try {
       this.appendRepositoryOutput(
         monitor,
@@ -376,6 +382,7 @@ export class TerminalManager {
         );
       }
 
+      updateSucceeded = true;
       if (this.repositoryMonitors.has(monitor)) {
         monitor.lastHash = hash;
         if (!this.pendingRepositoryUpdates.has(monitor)) {
@@ -391,6 +398,11 @@ export class TerminalManager {
     } finally {
       if (this.activeRepositoryUpdates.get(monitor) === hash) {
         this.activeRepositoryUpdates.delete(monitor);
+      }
+      if (monitor.terminalId) {
+        this.notifyTerminalUpdate(monitor.terminalId, {
+          terminalStatus: updateSucceeded ? "idle" : "failed"
+        });
       }
     }
   }
@@ -409,23 +421,28 @@ export class TerminalManager {
     signal: NodeJS.Signals | null
   ): void {
     this.activeProcesses.delete(child);
+    const isStartupTermination = this.startupTerminationProcesses.delete(child);
     if (
       this.isCleaningUp
       || this.state === "stopping"
       || this.startupAbortController?.signal.aborted
+      || isStartupTermination
     ) {
       return;
     }
 
     const reachedExpectedExit = terminal.readiness === "exit" && code === 0 && signal === null;
+    const detail = signal ? `sinal ${signal}` : `código ${code ?? "desconhecido"}`;
     this.notifyTerminalUpdate(terminalId, {
-      terminalStatus: reachedExpectedExit ? "ready" : "failed"
+      terminalStatus: reachedExpectedExit ? "ready" : "failed",
+      output: `\r\n[RepoInitializer] ${reachedExpectedExit
+        ? `Terminal encerrado com sucesso (${detail}).`
+        : `Erro no encerramento do terminal (${detail}).`}\r\n`
     });
     if (this.isStarting) {
       return;
     }
 
-    const detail = signal ? `sinal ${signal}` : `código ${code ?? "desconhecido"}`;
     if (!reachedExpectedExit && this.restartAllOnFailure && !this.recoveryCancelled) {
       this.scheduleRestartAfterFailure(terminal, detail);
       return;
@@ -455,6 +472,12 @@ export class TerminalManager {
       ...update
     };
     this.listeners.forEach((listener) => listener(terminalUpdate));
+  }
+
+  private resetTerminalStatuses(terminalIds?: string[]): void {
+    (terminalIds ?? this.recoveryTerminalIds ?? []).forEach((terminalId) => {
+      this.notifyTerminalUpdate(terminalId, { terminalStatus: "idle" });
+    });
   }
 
   onStateChange(listener: (update: TerminalStateUpdate) => void): () => void {
@@ -635,6 +658,7 @@ export class TerminalManager {
       commands: configuration.commands.map((terminal) => ({ ...terminal }))
     };
     this.recoveryTerminalIds = [...terminalIds];
+    this.resetTerminalStatuses(terminalIds);
     const controller = new AbortController();
     this.startupAbortController = controller;
     this.isStarting = true;
@@ -669,7 +693,7 @@ export class TerminalManager {
       );
     }
 
-    this.activeProcesses.set(child, terminal);
+    this.activeProcesses.set(child, { terminal, terminalId });
     const forwardOutput = (chunk: Buffer): void => {
       this.notifyTerminalUpdate(terminalId, { output: chunk.toString("utf8") });
     };
@@ -705,12 +729,26 @@ export class TerminalManager {
         if (!signal.aborted && this.state !== "stopping" && !this.isCleaningUp) {
           this.notifyTerminalUpdate(terminalId, { terminalStatus: "failed" });
         }
-        if (child.exitCode === null && child.signalCode === null) {
+        if (
+          child.exitCode === null
+          && child.signalCode === null
+          && child.pid !== undefined
+        ) {
+          this.startupTerminationProcesses.add(child);
           try {
             await terminateProcessTree(child);
+            this.notifyTerminalUpdate(terminalId, {
+              terminalStatus: signal.aborted || this.state === "stopping" ? "idle" : "failed",
+              output: `\r\n[RepoInitializer] Terminal encerrado com sucesso após falha na inicialização: ${getErrorMessage(error)}\r\n`
+            });
           } catch (cleanupError) {
+            const message = `Não foi possível encerrar o terminal após falha na inicialização: ${getErrorMessage(cleanupError)}`;
+            this.notifyTerminalUpdate(terminalId, {
+              terminalStatus: "failed",
+              output: `\r\n[RepoInitializer] ${message}\r\n`
+            });
             throw new TerminalStartupCleanupError(
-              `A tentativa falhou (${getErrorMessage(error)}) e o processo não pôde ser encerrado: ${getErrorMessage(cleanupError)}`
+              `A tentativa falhou (${getErrorMessage(error)}) e ${message}.`
             );
           }
         }
@@ -810,12 +848,27 @@ export class TerminalManager {
   }
 
   private async stopActiveProcesses(): Promise<string[]> {
+    const processes = Array.from(this.activeProcesses.entries());
     const results = await Promise.allSettled(
-      Array.from(this.activeProcesses.keys(), terminateProcessTree)
+      processes.map(([child]) => terminateProcessTree(child))
     );
-    return results.flatMap((result) => (
-      result.status === "rejected" ? [getErrorMessage(result.reason)] : []
-    ));
+    return results.flatMap((result, index) => {
+      const { terminal, terminalId } = processes[index][1];
+      if (result.status === "fulfilled") {
+        this.notifyTerminalUpdate(terminalId, {
+          terminalStatus: "idle",
+          output: "\r\n[RepoInitializer] Terminal encerrado com sucesso.\r\n"
+        });
+        return [];
+      }
+
+      const message = `Não foi possível encerrar "${terminal.command}": ${getErrorMessage(result.reason)}`;
+      this.notifyTerminalUpdate(terminalId, {
+        terminalStatus: "failed",
+        output: `\r\n[RepoInitializer] ${message}\r\n`
+      });
+      return [message];
+    });
   }
 }
 

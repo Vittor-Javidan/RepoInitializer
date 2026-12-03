@@ -17,7 +17,7 @@ export interface AppConfiguration {
 }
 
 export type TerminalRunState = "idle" | "starting" | "running" | "stopping" | "updating";
-export type TerminalCardStatus = "starting" | "ready" | "failed";
+export type TerminalCardStatus = "idle" | "starting" | "updating" | "ready" | "failed";
 
 export interface TerminalStateUpdate {
   state: TerminalRunState;

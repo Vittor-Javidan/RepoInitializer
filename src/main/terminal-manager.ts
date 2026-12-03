@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { createConnection } from "node:net";
+import { join } from "node:path";
 import type {
   AppConfiguration,
   TerminalConfiguration,
@@ -13,6 +14,7 @@ const PORT_PROBE_TIMEOUT_MS = 1_000;
 const PROCESS_SHUTDOWN_TIMEOUT_MS = 5_000;
 const REPOSITORY_POLL_INTERVAL_MS = 60_000;
 const GIT_COMMAND_TIMEOUT_MS = 120_000;
+const NPM_INSTALL_TIMEOUT_MS = 600_000;
 const STARTUP_RETRY_INTERVAL_MS = 60_000;
 const STARTUP_TIMEOUT_MS = 120_000;
 
@@ -44,6 +46,7 @@ class TerminalStartupCleanupError extends Error {}
 export class TerminalManager {
   private readonly activeProcesses = new Map<ChildProcess, TerminalConfiguration>();
   private readonly listeners = new Set<(update: TerminalStateUpdate) => void>();
+  private readonly activeRepositoryUpdates = new Map<RepositoryMonitor, string>();
   private readonly pendingRepositoryUpdates = new Map<RepositoryMonitor, RepositoryUpdateRequest>();
   private readonly repositoryMonitors = new Set<RepositoryMonitor>();
   private readonly repositoryUpdatesRequired = new Set<RepositoryMonitor>();
@@ -136,6 +139,7 @@ export class TerminalManager {
         if (monitor.interval) {
           clearInterval(monitor.interval);
         }
+        this.activeRepositoryUpdates.delete(monitor);
         this.pendingRepositoryUpdates.delete(monitor);
         this.repositoryUpdatesRequired.delete(monitor);
       }
@@ -207,6 +211,13 @@ export class TerminalManager {
       return;
     }
 
+    if (
+      this.activeRepositoryUpdates.get(update.monitor) === update.hash
+      || this.pendingRepositoryUpdates.get(update.monitor)?.hash === update.hash
+    ) {
+      return;
+    }
+
     this.pendingRepositoryUpdates.set(update.monitor, update);
     this.repositoryUpdatesRequired.add(update.monitor);
     if (this.state === "starting" || this.state === "running") {
@@ -245,7 +256,9 @@ export class TerminalManager {
       return;
     }
     this.repositoryUpdatePromise = undefined;
-    this.startRepositoryUpdateWorker();
+    if (this.pendingRepositoryUpdates.size > 0) {
+      this.startRepositoryUpdateWorker();
+    }
   }
 
   private async processPendingRepositoryUpdates(): Promise<void> {
@@ -333,6 +346,7 @@ export class TerminalManager {
       this.appendRepositoryOutput(monitor, chunk);
     };
 
+    this.activeRepositoryUpdates.set(monitor, hash);
     try {
       this.appendRepositoryOutput(
         monitor,
@@ -349,6 +363,18 @@ export class TerminalManager {
         workingDirectory,
         forwardOutput
       );
+      this.appendRepositoryOutput(monitor, "\r\n[RepoInitializer] Fetch e pull concluídos.\r\n");
+
+      if (await hasPackageJson(workingDirectory)) {
+        this.appendRepositoryOutput(monitor, "\r\n> npm install\r\n");
+        await runNpmInstall(workingDirectory, forwardOutput);
+        this.appendRepositoryOutput(monitor, "\r\n[RepoInitializer] Dependências npm instaladas.\r\n");
+      } else {
+        this.appendRepositoryOutput(
+          monitor,
+          "\r\n[RepoInitializer] package.json não encontrado; npm install ignorado.\r\n"
+        );
+      }
 
       if (this.repositoryMonitors.has(monitor)) {
         monitor.lastHash = hash;
@@ -356,13 +382,16 @@ export class TerminalManager {
           this.repositoryUpdatesRequired.delete(monitor);
         }
       }
-      this.appendRepositoryOutput(monitor, "\r\n[RepoInitializer] Fetch e pull concluídos.\r\n");
     } catch (error) {
       this.appendRepositoryOutput(
         monitor,
         `\r\n[RepoInitializer] Falha ao atualizar o repositório: ${getErrorMessage(error)}\r\n`
       );
       throw error;
+    } finally {
+      if (this.activeRepositoryUpdates.get(monitor) === hash) {
+        this.activeRepositoryUpdates.delete(monitor);
+      }
     }
   }
 
@@ -825,14 +854,58 @@ async function getRepositoryHead(repositoryUrl: string): Promise<RepositoryHead>
   return { hash, ref };
 }
 
+async function hasPackageJson(workingDirectory: string): Promise<boolean> {
+  try {
+    return (await stat(join(workingDirectory, "package.json"))).isFile();
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
 function runGitCommand(
   args: string[],
   cwd?: string,
   onOutput?: (chunk: string) => void
 ): Promise<string> {
+  const commandName = args[0] ?? "comando";
+  return runProcessCommand(
+    "git",
+    args,
+    cwd,
+    onOutput,
+    `git ${commandName}`,
+    GIT_COMMAND_TIMEOUT_MS
+  );
+}
+
+function runNpmInstall(
+  cwd: string,
+  onOutput?: (chunk: string) => void
+): Promise<string> {
+  const isWindows = process.platform === "win32";
+  return runProcessCommand(
+    isWindows ? process.env.ComSpec ?? "cmd.exe" : "npm",
+    isWindows ? ["/d", "/s", "/c", "npm install"] : ["install"],
+    cwd,
+    onOutput,
+    "npm install",
+    NPM_INSTALL_TIMEOUT_MS
+  );
+}
+
+function runProcessCommand(
+  executable: string,
+  args: string[],
+  cwd: string | undefined,
+  onOutput: ((chunk: string) => void) | undefined,
+  commandName: string,
+  timeoutMs: number
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const commandName = args[0] ?? "comando";
-    const child = spawn("git", args, {
+    const child = spawn(executable, args, {
       cwd,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -874,16 +947,16 @@ function runGitCommand(
     child.stdout?.on("data", forwardStdout);
     child.stderr?.on("data", (chunk: Buffer) => onOutput?.(chunk.toString("utf8")));
     child.once("error", (error) => {
-      finish(new Error(`Não foi possível iniciar git ${commandName}: ${error.message}`));
+      finish(new Error(`Não foi possível iniciar ${commandName}: ${error.message}`));
     });
     child.once("close", (code, signal) => {
       if (timedOut) {
-        finish(new Error(`O comando git ${commandName} excedeu o limite de tempo.`));
+        finish(new Error(`O comando ${commandName} excedeu o limite de tempo.`));
         return;
       }
       if (code !== 0) {
         const detail = signal ? `sinal ${signal}` : `código ${code ?? "desconhecido"}`;
-        finish(new Error(`O comando git ${commandName} terminou com ${detail}.`));
+        finish(new Error(`O comando ${commandName} terminou com ${detail}.`));
         return;
       }
       finish();
@@ -896,10 +969,10 @@ function runGitCommand(
       timedOut = true;
       void terminateProcessTree(child).catch((error: unknown) => {
         finish(new Error(
-          `O comando git ${commandName} excedeu o limite de tempo e não pôde ser encerrado: ${getErrorMessage(error)}`
+          `O comando ${commandName} excedeu o limite de tempo e não pôde ser encerrado: ${getErrorMessage(error)}`
         ));
       });
-    }, GIT_COMMAND_TIMEOUT_MS);
+    }, timeoutMs);
   });
 }
 

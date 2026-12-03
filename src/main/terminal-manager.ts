@@ -11,6 +11,7 @@ import type {
 const PORT_POLL_INTERVAL_MS = 500;
 const PORT_PROBE_TIMEOUT_MS = 1_000;
 const PROCESS_SHUTDOWN_TIMEOUT_MS = 5_000;
+const STARTUP_RETRY_INTERVAL_MS = 60_000;
 const STARTUP_TIMEOUT_MS = 120_000;
 
 interface TerminalRunCommand {
@@ -18,11 +19,18 @@ interface TerminalRunCommand {
   terminalId: string;
 }
 
+class TerminalStartupCleanupError extends Error {}
+
 export class TerminalManager {
   private readonly activeProcesses = new Map<ChildProcess, TerminalConfiguration>();
   private readonly listeners = new Set<(update: TerminalStateUpdate) => void>();
   private isStarting = false;
   private isCleaningUp = false;
+  private recoveryConfiguration: AppConfiguration | undefined;
+  private recoveryPromise: Promise<void> | undefined;
+  private recoveryTerminalIds: string[] | undefined;
+  private recoveryCancelled = false;
+  private restartAllOnFailure = false;
   private startupAbortController: AbortController | undefined;
   private startupPromise: Promise<void> | undefined;
   private state: TerminalRunState = "idle";
@@ -56,6 +64,11 @@ export class TerminalManager {
     }
 
     const detail = signal ? `sinal ${signal}` : `código ${code ?? "desconhecido"}`;
+    if (!reachedExpectedExit && this.restartAllOnFailure && !this.recoveryCancelled) {
+      this.scheduleRestartAfterFailure(terminal, detail);
+      return;
+    }
+
     this.notify({
       state: this.activeProcesses.size > 0 ? "running" : "idle",
       message: reachedExpectedExit
@@ -90,6 +103,56 @@ export class TerminalManager {
     };
   }
 
+  private async restartAllAfterFailure(
+    terminal: TerminalConfiguration,
+    detail: string
+  ): Promise<void> {
+    this.notify({
+      state: "stopping",
+      message: `O terminal "${terminal.command}" encerrou (${detail}). Reiniciando todos os terminais em ordem.`,
+      isError: true
+    });
+    this.isCleaningUp = true;
+    const cleanupErrors = await this.stopActiveProcesses();
+    this.isCleaningUp = false;
+    if (cleanupErrors.length > 0) {
+      this.notify({
+        state: this.activeProcesses.size > 0 ? "running" : "idle",
+        message: `Não foi possível reiniciar todos os terminais: ${cleanupErrors.join(" ")}`,
+        isError: true
+      });
+      return;
+    }
+    if (this.recoveryCancelled) {
+      this.notify({ state: "idle" });
+      return;
+    }
+
+    const configuration = this.recoveryConfiguration;
+    const terminalIds = this.recoveryTerminalIds;
+    if (!configuration || !terminalIds) {
+      this.notify({
+        state: "idle",
+        message: "Não foi possível recuperar a configuração dos terminais.",
+        isError: true
+      });
+      return;
+    }
+
+    this.notify({ state: "idle" });
+    try {
+      await this.start(configuration, terminalIds);
+    } catch (error) {
+      if (!this.recoveryCancelled) {
+        this.notify({
+          state: this.activeProcesses.size > 0 ? "running" : "idle",
+          message: `Não foi possível reiniciar os terminais: ${getErrorMessage(error)}`,
+          isError: true
+        });
+      }
+    }
+  }
+
   private async runStart(
     configuration: AppConfiguration,
     terminalIds: string[],
@@ -101,11 +164,18 @@ export class TerminalManager {
         if (controller.signal.aborted) {
           throw new Error("A inicialização dos terminais foi cancelada.");
         }
-        await Promise.all(
-          stage.map(({ terminal, terminalId }) => (
-            this.startCommand(terminal, terminalId, controller.signal)
-          ))
-        );
+        const stageStarts = stage.map((command) => (
+          this.startCommandWithRetry(command, controller.signal)
+        ));
+        try {
+          await Promise.all(stageStarts);
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            controller.abort();
+          }
+          await Promise.allSettled(stageStarts);
+          throw error;
+        }
       }
       this.isStarting = false;
       this.notify({ state: this.activeProcesses.size > 0 ? "running" : "idle" });
@@ -127,6 +197,49 @@ export class TerminalManager {
     }
   }
 
+  private scheduleRestartAfterFailure(
+    terminal: TerminalConfiguration,
+    detail: string
+  ): void {
+    if (
+      this.recoveryPromise
+      || !this.recoveryConfiguration
+      || !this.recoveryTerminalIds
+    ) {
+      return;
+    }
+
+    const recoveryPromise = this.restartAllAfterFailure(terminal, detail);
+    this.recoveryPromise = recoveryPromise;
+    void recoveryPromise.then(
+      () => {
+        if (this.recoveryPromise === recoveryPromise) {
+          this.recoveryPromise = undefined;
+        }
+      },
+      (error: unknown) => {
+        this.notify({
+          state: this.activeProcesses.size > 0 ? "running" : "idle",
+          message: `Falha ao reiniciar os terminais: ${getErrorMessage(error)}`,
+          isError: true
+        });
+        if (this.recoveryPromise === recoveryPromise) {
+          this.recoveryPromise = undefined;
+        }
+      }
+    );
+  }
+
+  setRestartOnFailure(enabled: boolean): void {
+    this.restartAllOnFailure = enabled;
+    if (this.recoveryConfiguration) {
+      this.recoveryConfiguration = {
+        ...this.recoveryConfiguration,
+        restartAllOnFailure: enabled
+      };
+    }
+  }
+
   start(configuration: AppConfiguration, terminalIds: string[]): Promise<void> {
     if (process.platform !== "win32") {
       throw new Error("A execução dos terminais está disponível apenas no Windows.");
@@ -138,6 +251,13 @@ export class TerminalManager {
       throw new Error("Os identificadores dos cartões de terminal são inválidos.");
     }
 
+    this.recoveryCancelled = false;
+    this.restartAllOnFailure = configuration.restartAllOnFailure;
+    this.recoveryConfiguration = {
+      ...configuration,
+      commands: configuration.commands.map((terminal) => ({ ...terminal }))
+    };
+    this.recoveryTerminalIds = [...terminalIds];
     const controller = new AbortController();
     this.startupAbortController = controller;
     this.isStarting = true;
@@ -204,15 +324,48 @@ export class TerminalManager {
       .then(() => {
         this.notifyTerminalUpdate(terminalId, { terminalStatus: "ready" });
       })
-      .catch((error: unknown) => {
+      .catch(async (error: unknown) => {
         if (!signal.aborted && this.state !== "stopping" && !this.isCleaningUp) {
           this.notifyTerminalUpdate(terminalId, { terminalStatus: "failed" });
+        }
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            await terminateProcessTree(child);
+          } catch (cleanupError) {
+            throw new TerminalStartupCleanupError(
+              `A tentativa falhou (${getErrorMessage(error)}) e o processo não pôde ser encerrado: ${getErrorMessage(cleanupError)}`
+            );
+          }
         }
         throw error;
       });
   }
 
+  private async startCommandWithRetry(
+    { terminal, terminalId }: TerminalRunCommand,
+    signal: AbortSignal
+  ): Promise<void> {
+    while (!signal.aborted) {
+      try {
+        await this.startCommand(terminal, terminalId, signal);
+        return;
+      } catch (error) {
+        if (signal.aborted || error instanceof TerminalStartupCleanupError) {
+          throw error;
+        }
+        this.notify({
+          state: "starting",
+          message: `O terminal "${terminal.command}" falhou ao iniciar: ${getErrorMessage(error)}. Nova tentativa em 1 minuto.`,
+          isError: true
+        });
+        await waitForRetry(signal);
+      }
+    }
+    throw new Error("A inicialização dos terminais foi cancelada.");
+  }
+
   async stop(): Promise<void> {
+    this.recoveryCancelled = true;
     if (this.isStarting) {
       const controller = this.startupAbortController;
       controller?.abort();
@@ -225,6 +378,9 @@ export class TerminalManager {
           }
         }
       }
+    }
+    if (this.recoveryPromise) {
+      await this.recoveryPromise;
     }
     if (this.activeProcesses.size === 0) {
       this.notify({ state: "idle" });
@@ -499,6 +655,28 @@ function waitForReadiness(
     }
     if (terminal.readiness === "port") {
       checkPort();
+    }
+  });
+}
+
+function waitForRetry(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const finish = (error?: Error): void => {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", handleAbort);
+      if (error) {
+        reject(error);
+      } else {
+        resolve();
+      }
+    };
+    const handleAbort = (): void => {
+      finish(new Error("A inicialização dos terminais foi cancelada."));
+    };
+    const timeout = setTimeout(() => finish(), STARTUP_RETRY_INTERVAL_MS);
+    signal.addEventListener("abort", handleAbort, { once: true });
+    if (signal.aborted) {
+      handleAbort();
     }
   });
 }

@@ -37,8 +37,41 @@
             <strong>Iniciar com o Windows</strong>
             <small id="startup-caption">Ativado para esta configuração</small>
           </span>
-          <label class="switch" aria-label="Iniciar comandos com o Windows">
+          <label class="switch" aria-label="Iniciar o aplicativo com o Windows">
             <input id="startup-toggle" type="checkbox" checked>
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="startup-card sidebar-startup-card">
+          <span class="startup-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 5h14v14H5z"></path>
+              <path d="m9 8 6 4-6 4V8Z"></path>
+            </svg>
+          </span>
+          <span class="startup-copy">
+            <strong>Iniciar terminais automaticamente</strong>
+            <small>Quando o aplicativo abrir</small>
+          </span>
+          <label class="switch" aria-label="Iniciar automaticamente todos os terminais ao abrir o aplicativo">
+            <input id="auto-start-terminals-toggle" type="checkbox">
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="startup-card sidebar-startup-card">
+          <span class="startup-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 7v5h-5"></path>
+              <path d="M4.9 9a8 8 0 0 1 13.4-2L20 12M4 17v-5h5"></path>
+              <path d="M19.1 15a8 8 0 0 1-13.4 2L4 12"></path>
+            </svg>
+          </span>
+          <span class="startup-copy">
+            <strong>Reiniciar todos após falha em execução</strong>
+            <small>Durante a inicialização, só o terminal com erro será tentado novamente a cada minuto</small>
+          </span>
+          <label class="switch" aria-label="Parar e reiniciar todos os terminais em ordem após uma falha inesperada">
+            <input id="restart-all-toggle" type="checkbox">
             <span class="switch-track"></span>
           </label>
         </div>
@@ -50,7 +83,7 @@
           <span>Salvar configuração</span>
         </button>
       </div>
-      <div class="sidebar-version">v0.2.0</div>
+      <div class="sidebar-version">v0.3.0</div>
     </aside>
 
     <main class="main-content">

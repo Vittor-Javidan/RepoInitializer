@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   DEFAULT_CONFIGURATION,
   isAppConfiguration,
+  normalizeAppConfiguration,
   type AppConfiguration
 } from "../shared/configuration";
 import { TerminalManager } from "./terminal-manager";
@@ -16,6 +17,8 @@ let isQuitting = false;
 function createDefaultConfiguration(): AppConfiguration {
   return {
     startupEnabled: DEFAULT_CONFIGURATION.startupEnabled,
+    autoStartTerminals: DEFAULT_CONFIGURATION.autoStartTerminals,
+    restartAllOnFailure: DEFAULT_CONFIGURATION.restartAllOnFailure,
     commands: DEFAULT_CONFIGURATION.commands.map((command) => ({ ...command }))
   };
 }
@@ -98,8 +101,8 @@ function isTerminalIds(value: unknown, commandCount: number): value is string[] 
 async function readConfiguration(): Promise<AppConfiguration> {
   try {
     const contents = await readFile(getConfigurationPath(), "utf8");
-    const configuration: unknown = JSON.parse(contents);
-    if (!isAppConfiguration(configuration)) {
+    const configuration = normalizeAppConfiguration(JSON.parse(contents));
+    if (!configuration) {
       throw new TypeError("O arquivo de configuração possui um formato inválido.");
     }
     return configuration;
@@ -118,6 +121,8 @@ function registerIpcHandlers(): void {
       throw new TypeError("A configuração enviada possui um formato inválido.");
     }
     await writeFile(getConfigurationPath(), JSON.stringify(value, null, 2), "utf8");
+    terminalManager.setRestartOnFailure(value.restartAllOnFailure);
+    synchronizeStartupSetting(value.startupEnabled);
   });
   ipcMain.handle("terminals:start", (_event, value: unknown, terminalIds: unknown) => {
     if (!isAppConfiguration(value)) {
@@ -150,9 +155,27 @@ function showMainWindow(): void {
   mainWindow.focus();
 }
 
+function synchronizeStartupSetting(startupEnabled: boolean): void {
+  if (process.platform !== "win32") {
+    return;
+  }
+
+  app.setLoginItemSettings({
+    openAtLogin: startupEnabled,
+    path: app.getPath("exe"),
+    args: app.isPackaged ? [] : [app.getAppPath()]
+  });
+}
+
 app.whenReady()
-  .then(() => {
+  .then(async () => {
     app.setAppUserModelId("com.brastecno.repoinitializer");
+    try {
+      const configuration = await readConfiguration();
+      synchronizeStartupSetting(configuration.startupEnabled);
+    } catch (error) {
+      console.error("Não foi possível configurar a inicialização do RepoInitializer com o Windows.", error);
+    }
     registerIpcHandlers();
     if (process.platform === "win32") {
       createTray();

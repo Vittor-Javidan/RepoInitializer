@@ -15,6 +15,8 @@ let cards: HTMLElement[] = [];
 const stageRoot = getElement<HTMLDivElement>("#stages");
 const emptyState = getElement<HTMLDivElement>("#empty-state");
 const startupToggle = getElement<HTMLInputElement>("#startup-toggle");
+const autoStartTerminalsToggle = getElement<HTMLInputElement>("#auto-start-terminals-toggle");
+const restartAllToggle = getElement<HTMLInputElement>("#restart-all-toggle");
 const startButton = getElement<HTMLButtonElement>("#start-terminals");
 const saveButton = getElement<HTMLButtonElement>("#save-button");
 const toast = getElement<HTMLDivElement>("#toast");
@@ -52,7 +54,7 @@ function appendTerminalOutput(card: HTMLElement, chunk: string): void {
 function bindEvents(): void {
   getElement<HTMLButtonElement>("#add-terminal").addEventListener("click", addTerminal);
   startButton.addEventListener("click", () => {
-    if (terminalRunState === "running") {
+    if (terminalRunState === "running" || terminalRunState === "starting") {
       void stopTerminals();
     } else if (terminalRunState === "idle") {
       void startTerminals();
@@ -123,6 +125,8 @@ function bindEvents(): void {
     updateStartupCaption();
     markUnsaved();
   });
+  autoStartTerminalsToggle.addEventListener("change", markUnsaved);
+  restartAllToggle.addEventListener("change", markUnsaved);
 
   saveButton.addEventListener("click", () => {
     void saveConfiguration();
@@ -179,6 +183,8 @@ function getElement<T extends HTMLElement>(selector: string, root: ParentNode = 
 function getFormConfiguration(): AppConfiguration {
   return {
     startupEnabled: startupToggle.checked,
+    autoStartTerminals: autoStartTerminalsToggle.checked,
+    restartAllOnFailure: restartAllToggle.checked,
     commands: cards.map((card) => ({
       path: getCardField<HTMLInputElement>(card, "path").value.trim(),
       command: getCardField<HTMLInputElement>(card, "command").value.trim(),
@@ -240,6 +246,8 @@ async function initialize(): Promise<void> {
   }
   cards = configuration.commands.map(createCommandCard);
   startupToggle.checked = configuration.startupEnabled;
+  autoStartTerminalsToggle.checked = configuration.autoStartTerminals;
+  restartAllToggle.checked = configuration.restartAllOnFailure;
   updateStartupCaption();
   renderStages();
   bindEvents();
@@ -248,6 +256,9 @@ async function initialize(): Promise<void> {
   } catch (error) {
     console.error("Não foi possível consultar o estado dos terminais.", error);
     showToast("Não foi possível consultar o estado dos terminais.", true);
+  }
+  if (configuration.autoStartTerminals && terminalRunState === "idle") {
+    await startTerminals();
   }
 }
 
@@ -448,19 +459,19 @@ function updateReadiness(card: HTMLElement): void {
 
 function updateStartupCaption(): void {
   getElement<HTMLElement>("#startup-caption").textContent = startupToggle.checked
-    ? "Ativado para esta configuração"
-    : "Desativado para esta configuração";
+    ? "O aplicativo abre com o Windows"
+    : "O aplicativo não abre com o Windows";
 }
 
 function updateTerminalAction(state: TerminalRunState): void {
   terminalRunState = state;
   const labels: Record<TerminalRunState, string> = {
     idle: "Iniciar terminais",
-    starting: "Iniciando terminais...",
+    starting: "Cancelar inicialização",
     running: "Parar terminais",
     stopping: "Parando terminais..."
   };
-  startButton.disabled = state === "starting" || state === "stopping";
+  startButton.disabled = state === "stopping";
   getElement<HTMLSpanElement>("span", startButton).textContent = labels[state];
   startButton.setAttribute("aria-label", labels[state]);
 }

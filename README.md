@@ -27,6 +27,10 @@ O instalador `.exe` da versão do `package.json` será criado em `release/`.
 
 A configuração é armazenada localmente no diretório de dados do aplicativo Electron.
 
+## Recuperação automática
+
+As opções da barra lateral permitem iniciar o aplicativo com o Windows, iniciar todos os terminais quando o aplicativo abrir e reiniciar todos os terminais em ordem após uma falha inesperada. Durante a inicialização, se um terminal falhar, somente ele será tentado novamente a cada minuto, sem limite de tentativas e sem reiniciar os terminais anteriores.
+
 ## Iniciar terminais
 
 O botão **Iniciar terminais** salva a configuração atual e executa os comandos em segundo plano. Terminais com a mesma ordem iniciam em paralelo; a etapa seguinte aguarda os critérios de prontidão configurados (porta local, texto no output ou encerramento bem-sucedido). Cada critério tem um limite de espera de dois minutos.

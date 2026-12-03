@@ -10,6 +10,8 @@ export interface TerminalConfiguration {
 
 export interface AppConfiguration {
   startupEnabled: boolean;
+  autoStartTerminals: boolean;
+  restartAllOnFailure: boolean;
   commands: TerminalConfiguration[];
 }
 
@@ -36,6 +38,8 @@ export interface RepoInitializerApi {
 
 export const DEFAULT_CONFIGURATION: AppConfiguration = {
   startupEnabled: true,
+  autoStartTerminals: false,
+  restartAllOnFailure: false,
   commands: [
     {
       path: "E:\\Projetos\\api-local",
@@ -64,6 +68,8 @@ export const DEFAULT_CONFIGURATION: AppConfiguration = {
 export function isAppConfiguration(value: unknown): value is AppConfiguration {
   return isRecord(value)
     && typeof value.startupEnabled === "boolean"
+    && typeof value.autoStartTerminals === "boolean"
+    && typeof value.restartAllOnFailure === "boolean"
     && Array.isArray(value.commands)
     && value.commands.every(isTerminalConfiguration);
 }
@@ -84,4 +90,26 @@ function isTerminalConfiguration(value: unknown): value is TerminalConfiguration
     && Number(value.order) > 0
     && isReadinessMode(value.readiness)
     && typeof value.readinessValue === "string";
+}
+
+export function normalizeAppConfiguration(value: unknown): AppConfiguration | undefined {
+  if (
+    !isRecord(value)
+    || typeof value.startupEnabled !== "boolean"
+    || (value.autoStartTerminals !== undefined
+      && typeof value.autoStartTerminals !== "boolean")
+    || (value.restartAllOnFailure !== undefined
+      && typeof value.restartAllOnFailure !== "boolean")
+    || !Array.isArray(value.commands)
+    || !value.commands.every(isTerminalConfiguration)
+  ) {
+    return undefined;
+  }
+
+  return {
+    startupEnabled: value.startupEnabled,
+    autoStartTerminals: value.autoStartTerminals === true,
+    restartAllOnFailure: value.restartAllOnFailure === true,
+    commands: value.commands
+  };
 }

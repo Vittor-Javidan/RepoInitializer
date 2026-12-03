@@ -1,0 +1,71 @@
+export type ReadinessMode = "port" | "output" | "exit";
+
+export interface TerminalConfiguration {
+  path: string;
+  command: string;
+  order: number;
+  readiness: ReadinessMode;
+  readinessValue: string;
+}
+
+export interface AppConfiguration {
+  startupEnabled: boolean;
+  commands: TerminalConfiguration[];
+}
+
+export interface RepoInitializerApi {
+  loadConfiguration: () => Promise<AppConfiguration>;
+  saveConfiguration: (configuration: AppConfiguration) => Promise<void>;
+}
+
+export const DEFAULT_CONFIGURATION: AppConfiguration = {
+  startupEnabled: true,
+  commands: [
+    {
+      path: "E:\\Projetos\\api-local",
+      command: "npm run dev",
+      order: 1,
+      readiness: "port",
+      readinessValue: "2999"
+    },
+    {
+      path: "E:\\Projetos\\worker-fila",
+      command: "npm run worker",
+      order: 1,
+      readiness: "output",
+      readinessValue: "Worker pronto"
+    },
+    {
+      path: "E:\\Projetos\\painel-web",
+      command: "npm run dev",
+      order: 2,
+      readiness: "port",
+      readinessValue: "3000"
+    }
+  ]
+};
+
+export function isAppConfiguration(value: unknown): value is AppConfiguration {
+  return isRecord(value)
+    && typeof value.startupEnabled === "boolean"
+    && Array.isArray(value.commands)
+    && value.commands.every(isTerminalConfiguration);
+}
+
+export function isReadinessMode(value: unknown): value is ReadinessMode {
+  return value === "port" || value === "output" || value === "exit";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isTerminalConfiguration(value: unknown): value is TerminalConfiguration {
+  return isRecord(value)
+    && typeof value.path === "string"
+    && typeof value.command === "string"
+    && Number.isInteger(value.order)
+    && Number(value.order) > 0
+    && isReadinessMode(value.readiness)
+    && typeof value.readinessValue === "string";
+}

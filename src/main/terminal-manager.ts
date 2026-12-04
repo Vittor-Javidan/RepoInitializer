@@ -53,6 +53,8 @@ export class TerminalManager {
   private readonly startupTerminationProcesses = new WeakSet<ChildProcess>();
   private isStarting = false;
   private isCleaningUp = false;
+  private isPreparingStartup = false;
+  private startupPreparationCancelled = false;
   private recoveryConfiguration: AppConfiguration | undefined;
   private recoveryPromise: Promise<void> | undefined;
   private recoveryTerminalIds: string[] | undefined;
@@ -187,7 +189,18 @@ export class TerminalManager {
         return;
       }
       if (monitor.lastHash === undefined) {
-        monitor.lastHash = head.hash;
+        const localHash = await getLocalRepositoryHead(monitor.terminal.path.trim());
+        if (!this.repositoryMonitors.has(monitor)) {
+          return;
+        }
+        if (
+          localHash !== head.hash
+          || this.repositoryUpdatesRequired.has(monitor)
+        ) {
+          this.queueRepositoryUpdate({ monitor, ...head });
+        } else {
+          monitor.lastHash = head.hash;
+        }
         return;
       }
 
@@ -625,11 +638,58 @@ export class TerminalManager {
     }
   }
 
+  private async synchronizeRepositoriesBeforeStart(): Promise<void> {
+    const monitors = Array.from(this.repositoryMonitors);
+    const results = await Promise.allSettled(monitors.map(async (monitor) => {
+      const head = await getRepositoryHead(monitor.terminal.repositoryUrl.trim());
+      if (!this.repositoryMonitors.has(monitor)) {
+        return;
+      }
+
+      const localHash = await getLocalRepositoryHead(monitor.terminal.path.trim());
+      if (!this.repositoryMonitors.has(monitor)) {
+        return;
+      }
+
+      if (
+        localHash !== head.hash
+        || this.repositoryUpdatesRequired.has(monitor)
+      ) {
+        this.queueRepositoryUpdate({ monitor, ...head });
+      } else {
+        monitor.lastHash = head.hash;
+      }
+    }));
+
+    while (this.repositoryUpdatePromise) {
+      await this.repositoryUpdatePromise;
+    }
+
+    const failures = results.flatMap((result, index) => (
+      result.status === "rejected" && this.repositoryMonitors.has(monitors[index])
+        ? [`"${monitors[index].terminal.path}": ${getErrorMessage(result.reason)}`]
+        : []
+    ));
+    if (failures.length > 0) {
+      throw new Error(
+        `Não foi possível verificar se os repositórios Git estão atualizados: ${failures.join("; ")}`
+      );
+    }
+
+    if (this.repositoryUpdatesRequired.size > 0) {
+      const paths = Array.from(this.repositoryUpdatesRequired)
+        .map((monitor) => `"${monitor.terminal.path}"`);
+      throw new Error(
+        `Não foi possível atualizar os repositórios Git: ${paths.join(", ")}.`
+      );
+    }
+  }
+
   start(configuration: AppConfiguration, terminalIds: string[]): Promise<void> {
     return this.startInternal(configuration, terminalIds, false);
   }
 
-  private startInternal(
+  private async startInternal(
     configuration: AppConfiguration,
     terminalIds: string[],
     fromRepositoryUpdate: boolean
@@ -637,13 +697,13 @@ export class TerminalManager {
     if (process.platform !== "win32") {
       throw new Error("A execução dos terminais está disponível apenas no Windows.");
     }
-    if (
-      !fromRepositoryUpdate
-      && (this.repositoryUpdatePromise || this.repositoryUpdatesRequired.size > 0)
-    ) {
-      throw new Error("Aguarde a conclusão da atualização dos repositórios Git.");
+    if (this.isPreparingStartup) {
+      throw new Error("Já existe uma inicialização de terminais em andamento.");
     }
-    if (this.state !== "idle" || this.activeProcesses.size > 0) {
+    if (
+      (this.state !== "idle" && this.state !== "updating")
+      || this.activeProcesses.size > 0
+    ) {
       throw new Error("Já existe uma sequência de terminais em execução.");
     }
     if (terminalIds.length !== configuration.commands.length) {
@@ -659,6 +719,32 @@ export class TerminalManager {
     };
     this.recoveryTerminalIds = [...terminalIds];
     this.resetTerminalStatuses(terminalIds);
+
+    if (!fromRepositoryUpdate && this.repositoryMonitors.size > 0) {
+      this.isPreparingStartup = true;
+      this.startupPreparationCancelled = false;
+      if (this.state !== "updating") {
+        this.notify({
+          state: "updating",
+          message: "Verificando se os repositórios Git estão atualizados antes de iniciar os terminais."
+        });
+      }
+
+      try {
+        await this.synchronizeRepositoriesBeforeStart();
+        if (this.startupPreparationCancelled) {
+          throw new Error("A inicialização dos terminais foi cancelada.");
+        }
+      } catch (error) {
+        this.notify({ state: "idle" });
+        throw error;
+      } finally {
+        this.isPreparingStartup = false;
+      }
+
+      this.notify({ state: "idle" });
+    }
+
     const controller = new AbortController();
     this.startupAbortController = controller;
     this.isStarting = true;
@@ -788,6 +874,9 @@ export class TerminalManager {
   }
 
   private stopInternal(forRepositoryUpdate: boolean): Promise<void> {
+    if (!forRepositoryUpdate && this.isPreparingStartup) {
+      this.startupPreparationCancelled = true;
+    }
     if (!forRepositoryUpdate && this.repositoryUpdatePromise) {
       this.repositoryRestartCancelled = true;
       this.shouldRestartAfterRepositoryUpdate = false;
@@ -889,6 +978,15 @@ function getCommandStages(
   return Array.from(stages.entries())
     .sort(([left], [right]) => left - right)
     .map(([, stage]) => stage);
+}
+
+async function getLocalRepositoryHead(workingDirectory: string): Promise<string> {
+  const output = await runGitCommand(["rev-parse", "--verify", "HEAD"], workingDirectory);
+  const hash = output.trim();
+  if (!hash) {
+    throw new Error("O repositório local não informou um commit para HEAD.");
+  }
+  return hash;
 }
 
 async function getRepositoryHead(repositoryUrl: string): Promise<RepositoryHead> {

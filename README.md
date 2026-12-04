@@ -12,6 +12,7 @@ npm run dev
 ## Validar e gerar a versão compilada
 
 ```powershell
+npm test
 npm run typecheck
 npm run build
 npm run preview
@@ -39,6 +40,6 @@ No Windows, fechar a janela a mantém na bandeja do sistema. Use o ícone da ban
 
 ## Monitoramento Git
 
-No Windows, o aplicativo inicia minimizado. Em cada cartão, a URL do repositório Git é opcional; quando preenchida, o aplicativo consulta o `HEAD` remoto a cada minuto. Ao detectar uma alteração, encerra todos os terminais, executa `git fetch` e `git pull` nos repositórios alterados em paralelo, executa `npm install` nos que possuem `package.json` e reinicia os terminais somente após todas as atualizações terminarem. Se alguma atualização ou instalação falhar, os terminais permanecem parados e o aplicativo tenta novamente no próximo ciclo.
+No Windows, o aplicativo inicia minimizado. Em cada cartão, a URL do repositório Git é opcional; quando preenchida, o aplicativo consulta o `HEAD` remoto a cada minuto e compara o commit remoto com o `HEAD` local já na primeira verificação, para atualizar mudanças recebidas enquanto estava fechado. Antes de iniciar os terminais, também confirma que os repositórios configurados estão atualizados. Ao detectar uma alteração, encerra todos os terminais, executa `git fetch` e `git pull` nos repositórios alterados em paralelo, executa `npm install` nos que possuem `package.json` e reinicia os terminais somente após todas as atualizações terminarem. Se alguma atualização ou instalação falhar, os terminais permanecem parados e o aplicativo tenta novamente no próximo ciclo.
 
 A rotina não executa `reset --hard`: se o remoto retroceder para um commit anterior ao branch local, o `fetch` e o `pull` serão executados, mas commits locais mais recentes serão preservados.

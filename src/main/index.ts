@@ -13,6 +13,7 @@ const terminalManager = new TerminalManager();
 let mainWindow: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let isQuitting = false;
+let quitCleanupComplete = false;
 
 function createDefaultConfiguration(): AppConfiguration {
   return {
@@ -214,16 +215,22 @@ app.whenReady()
   });
 
 app.on("before-quit", (event) => {
-  if (isQuitting) {
+  if (quitCleanupComplete) {
     return;
   }
   event.preventDefault();
+  if (isQuitting) {
+    return;
+  }
   isQuitting = true;
-  void terminalManager.stop()
+  void terminalManager.stopForAppExit()
     .catch((error: unknown) => {
       console.error("Não foi possível encerrar os terminais antes de sair.", error);
     })
-    .finally(() => app.quit());
+    .finally(() => {
+      quitCleanupComplete = true;
+      app.quit();
+    });
 });
 
 app.on("window-all-closed", () => {

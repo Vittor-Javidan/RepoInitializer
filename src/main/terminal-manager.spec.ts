@@ -24,6 +24,7 @@ interface RepositoryScenario {
   keepTerminalAlive?: boolean;
   terminalChild?: FakeChild;
   ctrlCScript?: string;
+  taskkillArgs?: string[];
   onLocalHeadRead?: () => void;
 }
 
@@ -39,6 +40,7 @@ const EMPTY_CONFIGURATION: AppConfiguration = {
 };
 const LOCAL_HEAD = "a".repeat(40);
 const REMOTE_HEAD = "b".repeat(40);
+const WINDOWS_CTRL_C_EXIT_CODE = 0xC000013A;
 let activeScenario: RepositoryScenario | undefined;
 let nextPid = 1000;
 
@@ -46,7 +48,8 @@ function createFakeChildProcess(
   output: string,
   exitCode = 0,
   onClosed?: () => void,
-  keepAlive = false
+  keepAlive = false,
+  beforeClose?: () => void
 ): FakeChild {
   const child = new EventEmitter() as FakeChild;
   child.stdout = new PassThrough();
@@ -61,10 +64,11 @@ function createFakeChildProcess(
       return false;
     }
     child.receivedSignals.push(signal);
-    child.exitCode = 0;
+    const processExitCode = signal === "SIGINT" ? WINDOWS_CTRL_C_EXIT_CODE : 0;
+    child.exitCode = processExitCode;
     child.stdout.end();
     child.stderr.end();
-    setImmediate(() => child.emit("close", 0, null));
+    setImmediate(() => child.emit("close", processExitCode, null));
     return true;
   };
 
@@ -75,6 +79,7 @@ function createFakeChildProcess(
     if (keepAlive) {
       return;
     }
+    beforeClose?.();
     child.stdout.end();
     child.stderr.end();
     child.exitCode = exitCode;
@@ -123,8 +128,15 @@ function mockSpawn(executable: string, args: string[]): FakeChild {
     const encodedCommand = args[encodedCommandIndex + 1];
     assert.ok(encodedCommand, "O comando para enviar Ctrl+C precisa estar codificado.");
     scenario.ctrlCScript = Buffer.from(encodedCommand, "base64").toString("utf16le");
-    return createFakeChildProcess("", 0, () => {
+    return createFakeChildProcess("", 0, undefined, false, () => {
       scenario.terminalChild?.kill("SIGINT");
+    });
+  }
+  if (executable === "taskkill.exe") {
+    scenario.operations.push("taskkill");
+    scenario.taskkillArgs = args;
+    return createFakeChildProcess("", 0, () => {
+      scenario.terminalChild?.kill();
     });
   }
   if (executable === "git") {
@@ -286,13 +298,15 @@ test("Espera a atualização antes de iniciar os terminais", async (context) => 
   }
 });
 
-test("Encerra o servidor com Ctrl+C", async (context) => {
+test("Encerra o servidor com Ctrl+C sem acusar falha", async (context) => {
   if (process.platform !== "win32") {
     context.skip("O início dos terminais é compatível apenas com Windows.");
   }
 
   const workingDirectory = await createWorkingDirectory();
   const manager = new TerminalManager();
+  const updates: TerminalStateUpdate[] = [];
+  const unsubscribe = manager.onStateChange((update) => updates.push(update));
   const scenario: RepositoryScenario = {
     localHead: LOCAL_HEAD,
     remoteHead: REMOTE_HEAD,
@@ -317,11 +331,62 @@ test("Encerra o servidor com Ctrl+C", async (context) => {
     const terminalChild = scenario.terminalChild;
     assert.ok(terminalChild);
     await manager.stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
 
     assert.equal(manager.getState(), "idle");
     assert.deepEqual(scenario.operations, ["terminal", "ctrl+c"]);
     assert.deepEqual(terminalChild.receivedSignals, ["SIGINT"]);
     assert.ok(scenario.ctrlCScript?.includes("GenerateConsoleCtrlEvent(0, 0)"));
+    const terminalOutput = updates.map((update) => update.output ?? "").join("");
+    assert.match(terminalOutput, /Terminal encerrado com sucesso\./);
+    assert.doesNotMatch(terminalOutput, /Erro no encerramento do terminal/);
+  } finally {
+    unsubscribe();
+    activeScenario = undefined;
+    scenario.terminalChild?.kill();
+    await rm(workingDirectory, { recursive: true, force: true });
+  }
+});
+
+test("Encerra os processos filhos antes de sair", async (context) => {
+  if (process.platform !== "win32") {
+    context.skip("O encerramento da árvore de processos é compatível apenas com Windows.");
+  }
+
+  const workingDirectory = await createWorkingDirectory();
+  const manager = new TerminalManager();
+  const scenario: RepositoryScenario = {
+    localHead: LOCAL_HEAD,
+    remoteHead: REMOTE_HEAD,
+    operations: [],
+    keepTerminalAlive: true
+  };
+  activeScenario = scenario;
+
+  try {
+    await manager.start({
+      ...EMPTY_CONFIGURATION,
+      commands: [{
+        path: workingDirectory,
+        command: "node server.js",
+        repositoryUrl: "",
+        order: 1,
+        readiness: "output",
+        readinessValue: "server ready"
+      }]
+    }, ["shutdown"]);
+
+    const terminalChild = scenario.terminalChild;
+    assert.ok(terminalChild);
+    await manager.stopForAppExit();
+
+    assert.equal(manager.getState(), "idle");
+    assert.deepEqual(scenario.operations, ["terminal", "taskkill"]);
+    assert.deepEqual(
+      scenario.taskkillArgs,
+      ["/PID", String(terminalChild.pid), "/T", "/F"]
+    );
+    assert.equal(terminalChild.exitCode, 0);
   } finally {
     activeScenario = undefined;
     scenario.terminalChild?.kill();

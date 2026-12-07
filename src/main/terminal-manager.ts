@@ -12,6 +12,7 @@ import type {
 const PORT_POLL_INTERVAL_MS = 500;
 const PORT_PROBE_TIMEOUT_MS = 1_000;
 const PROCESS_SHUTDOWN_TIMEOUT_MS = 5_000;
+const closedChildProcesses = new WeakSet<ChildProcess>();
 const REPOSITORY_POLL_INTERVAL_MS = 60_000;
 const GIT_COMMAND_TIMEOUT_MS = 120_000;
 const NPM_INSTALL_TIMEOUT_MS = 600_000;
@@ -833,6 +834,7 @@ export class TerminalManager {
       }
     });
     child.once("close", (code, signal) => {
+      closedChildProcesses.add(child);
       child.stdout?.removeListener("data", forwardOutput);
       child.stderr?.removeListener("data", forwardOutput);
       this.handleProcessClose(child, terminal, terminalId, code, signal);
@@ -898,6 +900,42 @@ export class TerminalManager {
 
   async stop(): Promise<void> {
     return this.stopInternal(false);
+  }
+
+  async stopForAppExit(): Promise<void> {
+    this.recoveryCancelled = true;
+    this.repositoryRestartCancelled = true;
+    this.shouldRestartAfterRepositoryUpdate = false;
+    this.startupPreparationCancelled = true;
+
+    const startupController = this.startupAbortController;
+    const startupPromise = this.startupPromise;
+    startupController?.abort();
+
+    this.notify({ state: "stopping" });
+    const errors = await this.stopActiveProcesses(true);
+    if (startupPromise) {
+      try {
+        await startupPromise;
+      } catch (error) {
+        if (!startupController?.signal.aborted) {
+          throw error;
+        }
+      }
+    }
+    if (this.recoveryPromise) {
+      await this.recoveryPromise;
+    }
+
+    const remainingErrors = await this.stopActiveProcesses(true);
+    const allErrors = [...errors, ...remainingErrors];
+    const state = this.activeProcesses.size > 0 ? "running" : "idle";
+    if (allErrors.length > 0) {
+      const message = `Não foi possível encerrar todos os terminais: ${allErrors.join(" ")}`;
+      this.notify({ state, message, isError: true });
+      throw new Error(message);
+    }
+    this.notify({ state });
   }
 
   private async stopForRepositoryUpdate(): Promise<void> {
@@ -967,10 +1005,12 @@ export class TerminalManager {
     this.notify({ state });
   }
 
-  private async stopActiveProcesses(): Promise<string[]> {
+  private async stopActiveProcesses(forceTreeTermination = false): Promise<string[]> {
     const processes = Array.from(this.activeProcesses.entries());
     const results = await Promise.allSettled(
-      processes.map(([child]) => sendProcessInterrupt(child))
+      processes.map(([child]) => (
+        forceTreeTermination ? terminateProcessTree(child) : sendProcessInterrupt(child)
+      ))
     );
     return results.flatMap((result, index) => {
       const { terminal, terminalId } = processes[index][1];
@@ -982,7 +1022,9 @@ export class TerminalManager {
         return [];
       }
 
-      const message = `Não foi possível encerrar "${terminal.command}" com Ctrl+C: ${getErrorMessage(result.reason)}`;
+      const message = forceTreeTermination
+        ? `Não foi possível encerrar a árvore de processos de "${terminal.command}": ${getErrorMessage(result.reason)}`
+        : `Não foi possível encerrar "${terminal.command}" com Ctrl+C: ${getErrorMessage(result.reason)}`;
       this.notifyTerminalUpdate(terminalId, {
         terminalStatus: "failed",
         output: `\r\n[RepoInitializer] ${message}\r\n`
@@ -1136,6 +1178,7 @@ function runProcessCommand(
       finish(new Error(`Não foi possível iniciar ${commandName}: ${error.message}`));
     });
     child.once("close", (code, signal) => {
+      closedChildProcesses.add(child);
       if (timedOut) {
         finish(new Error(`O comando ${commandName} excedeu o limite de tempo.`));
         return;
@@ -1193,17 +1236,19 @@ function runTaskkill(pid: number): Promise<number> {
 }
 
 async function sendProcessInterrupt(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  if (closedChildProcesses.has(child)) {
     return;
   }
 
-  if (process.platform === "win32") {
-    if (child.pid === undefined) {
-      throw new Error("O processo não possui um identificador válido.");
+  if (child.exitCode === null && child.signalCode === null) {
+    if (process.platform === "win32") {
+      if (child.pid === undefined) {
+        throw new Error("O processo não possui um identificador válido.");
+      }
+      await sendWindowsCtrlC(child.pid);
+    } else if (!child.kill("SIGINT")) {
+      throw new Error(`Não foi possível interromper o processo ${child.pid ?? ""}.`);
     }
-    await sendWindowsCtrlC(child.pid);
-  } else if (!child.kill("SIGINT")) {
-    throw new Error(`Não foi possível interromper o processo ${child.pid ?? ""}.`);
   }
 
   await waitForProcessClose(child);
@@ -1304,7 +1349,7 @@ async function validateConfiguration(
 }
 
 function waitForProcessClose(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  if (closedChildProcesses.has(child)) {
     return Promise.resolve();
   }
 
@@ -1315,6 +1360,7 @@ function waitForProcessClose(child: ChildProcess): Promise<void> {
     }, PROCESS_SHUTDOWN_TIMEOUT_MS);
     const onClose = (): void => {
       clearTimeout(timeout);
+      closedChildProcesses.add(child);
       resolve();
     };
     child.once("close", onClose);

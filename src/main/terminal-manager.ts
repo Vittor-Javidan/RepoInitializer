@@ -17,6 +17,37 @@ const GIT_COMMAND_TIMEOUT_MS = 120_000;
 const NPM_INSTALL_TIMEOUT_MS = 600_000;
 const STARTUP_RETRY_INTERVAL_MS = 60_000;
 const STARTUP_TIMEOUT_MS = 120_000;
+const WINDOWS_CTRL_C_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RepoInitializerConsoleControl {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool FreeConsole();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AttachConsole(uint processId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
+}
+'@
+[void][RepoInitializerConsoleControl]::FreeConsole()
+if (-not [RepoInitializerConsoleControl]::AttachConsole(__PROCESS_ID__)) {
+    [Console]::Error.WriteLine([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    exit 1
+}
+if (-not [RepoInitializerConsoleControl]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)) {
+    [Console]::Error.WriteLine([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    exit 1
+}
+if (-not [RepoInitializerConsoleControl]::GenerateConsoleCtrlEvent(0, 0)) {
+    [Console]::Error.WriteLine([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    exit 1
+}
+exit 0
+`;
 
 interface TerminalRunCommand {
   terminal: TerminalConfiguration;
@@ -939,7 +970,7 @@ export class TerminalManager {
   private async stopActiveProcesses(): Promise<string[]> {
     const processes = Array.from(this.activeProcesses.entries());
     const results = await Promise.allSettled(
-      processes.map(([child]) => terminateProcessTree(child))
+      processes.map(([child]) => sendProcessInterrupt(child))
     );
     return results.flatMap((result, index) => {
       const { terminal, terminalId } = processes[index][1];
@@ -951,7 +982,7 @@ export class TerminalManager {
         return [];
       }
 
-      const message = `Não foi possível encerrar "${terminal.command}": ${getErrorMessage(result.reason)}`;
+      const message = `Não foi possível encerrar "${terminal.command}" com Ctrl+C: ${getErrorMessage(result.reason)}`;
       this.notifyTerminalUpdate(terminalId, {
         terminalStatus: "failed",
         output: `\r\n[RepoInitializer] ${message}\r\n`
@@ -978,6 +1009,10 @@ function getCommandStages(
   return Array.from(stages.entries())
     .sort(([left], [right]) => left - right)
     .map(([, stage]) => stage);
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 async function getLocalRepositoryHead(workingDirectory: string): Promise<string> {
@@ -1127,10 +1162,6 @@ function runProcessCommand(
   });
 }
 
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function isPortReady(port: number): Promise<boolean> {
   const probe = (host: string): Promise<boolean> => new Promise((resolve) => {
     const socket = createConnection({ host, port });
@@ -1158,6 +1189,50 @@ function runTaskkill(pid: number): Promise<number> {
       reject(new Error(`Não foi possível encerrar o processo ${pid}: ${error.message}`));
     });
     taskkill.once("close", (code) => resolve(code ?? 1));
+  });
+}
+
+async function sendProcessInterrupt(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+
+  if (process.platform === "win32") {
+    if (child.pid === undefined) {
+      throw new Error("O processo não possui um identificador válido.");
+    }
+    await sendWindowsCtrlC(child.pid);
+  } else if (!child.kill("SIGINT")) {
+    throw new Error(`Não foi possível interromper o processo ${child.pid ?? ""}.`);
+  }
+
+  await waitForProcessClose(child);
+}
+
+function sendWindowsCtrlC(pid: number): Promise<void> {
+  const script = WINDOWS_CTRL_C_SCRIPT.replace("__PROCESS_ID__", String(pid));
+  const encodedScript = Buffer.from(script, "utf16le").toString("base64");
+  return new Promise((resolve, reject) => {
+    const controlProcess = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodedScript],
+      { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] }
+    );
+    let errorOutput = "";
+    controlProcess.stderr?.on("data", (chunk: Buffer) => {
+      errorOutput += chunk.toString("utf8");
+    });
+    controlProcess.once("error", (error) => {
+      reject(new Error(`Não foi possível iniciar o envio de Ctrl+C ao processo ${pid}: ${error.message}`));
+    });
+    controlProcess.once("close", (code) => {
+      if (code === 0) {
+        resolve();
+        return;
+      }
+      const detail = errorOutput.trim() || `código ${code ?? "desconhecido"}`;
+      reject(new Error(`Não foi possível enviar Ctrl+C ao processo ${pid}: ${detail}`));
+    });
   });
 }
 

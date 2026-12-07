@@ -13,13 +13,17 @@ interface FakeChild extends EventEmitter {
   exitCode: number | null;
   signalCode: NodeJS.Signals | null;
   pid: number;
-  kill: () => boolean;
+  receivedSignals: (NodeJS.Signals | undefined)[];
+  kill: (signal?: NodeJS.Signals) => boolean;
 }
 
 interface RepositoryScenario {
   localHead: string;
   remoteHead: string;
   operations: string[];
+  keepTerminalAlive?: boolean;
+  terminalChild?: FakeChild;
+  ctrlCScript?: string;
   onLocalHeadRead?: () => void;
 }
 
@@ -41,7 +45,8 @@ let nextPid = 1000;
 function createFakeChildProcess(
   output: string,
   exitCode = 0,
-  onClosed?: () => void
+  onClosed?: () => void,
+  keepAlive = false
 ): FakeChild {
   const child = new EventEmitter() as FakeChild;
   child.stdout = new PassThrough();
@@ -49,12 +54,16 @@ function createFakeChildProcess(
   child.exitCode = null;
   child.signalCode = null;
   child.pid = nextPid;
+  child.receivedSignals = [];
   nextPid += 1;
-  child.kill = () => {
+  child.kill = (signal) => {
     if (child.exitCode !== null) {
       return false;
     }
+    child.receivedSignals.push(signal);
     child.exitCode = 0;
+    child.stdout.end();
+    child.stderr.end();
     setImmediate(() => child.emit("close", 0, null));
     return true;
   };
@@ -62,6 +71,9 @@ function createFakeChildProcess(
   setImmediate(() => {
     if (output) {
       child.stdout.write(output);
+    }
+    if (keepAlive) {
+      return;
     }
     child.stdout.end();
     child.stderr.end();
@@ -104,6 +116,17 @@ function mockSpawn(executable: string, args: string[]): FakeChild {
   assert.ok(scenario, "O cenário do teste precisa estar configurado.");
 
   let output = "";
+  let keepAlive = false;
+  if (executable === "powershell.exe") {
+    scenario.operations.push("ctrl+c");
+    const encodedCommandIndex = args.indexOf("-EncodedCommand");
+    const encodedCommand = args[encodedCommandIndex + 1];
+    assert.ok(encodedCommand, "O comando para enviar Ctrl+C precisa estar codificado.");
+    scenario.ctrlCScript = Buffer.from(encodedCommand, "base64").toString("utf16le");
+    return createFakeChildProcess("", 0, () => {
+      scenario.terminalChild?.kill("SIGINT");
+    });
+  }
   if (executable === "git") {
     switch (args[0]) {
       case "ls-remote":
@@ -128,8 +151,14 @@ function mockSpawn(executable: string, args: string[]): FakeChild {
     scenario.operations.push("npm install");
   } else {
     scenario.operations.push("terminal");
+    keepAlive = scenario.keepTerminalAlive ?? false;
+    output = keepAlive ? "server ready" : output;
   }
-  return createFakeChildProcess(output);
+  const child = createFakeChildProcess(output, 0, undefined, keepAlive);
+  if (keepAlive) {
+    scenario.terminalChild = child;
+  }
+  return child;
 }
 
 function waitForRepositoryUpdate(manager: TerminalStateSource): Promise<TerminalStateUpdate> {
@@ -253,6 +282,49 @@ test("Espera a atualização antes de iniciar os terminais", async (context) => 
   } finally {
     manager.configureRepositoryMonitoring(EMPTY_CONFIGURATION);
     activeScenario = undefined;
+    await rm(workingDirectory, { recursive: true, force: true });
+  }
+});
+
+test("Encerra o servidor com Ctrl+C", async (context) => {
+  if (process.platform !== "win32") {
+    context.skip("O início dos terminais é compatível apenas com Windows.");
+  }
+
+  const workingDirectory = await createWorkingDirectory();
+  const manager = new TerminalManager();
+  const scenario: RepositoryScenario = {
+    localHead: LOCAL_HEAD,
+    remoteHead: REMOTE_HEAD,
+    operations: [],
+    keepTerminalAlive: true
+  };
+  activeScenario = scenario;
+
+  try {
+    await manager.start({
+      ...EMPTY_CONFIGURATION,
+      commands: [{
+        path: workingDirectory,
+        command: "node server.js",
+        repositoryUrl: "",
+        order: 1,
+        readiness: "output",
+        readinessValue: "server ready"
+      }]
+    }, ["server"]);
+
+    const terminalChild = scenario.terminalChild;
+    assert.ok(terminalChild);
+    await manager.stop();
+
+    assert.equal(manager.getState(), "idle");
+    assert.deepEqual(scenario.operations, ["terminal", "ctrl+c"]);
+    assert.deepEqual(terminalChild.receivedSignals, ["SIGINT"]);
+    assert.ok(scenario.ctrlCScript?.includes("GenerateConsoleCtrlEvent(0, 0)"));
+  } finally {
+    activeScenario = undefined;
+    scenario.terminalChild?.kill();
     await rm(workingDirectory, { recursive: true, force: true });
   }
 });
